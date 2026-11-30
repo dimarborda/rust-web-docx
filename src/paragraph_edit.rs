@@ -827,7 +827,14 @@ impl RunModel {
     }
 }
 
-fn parse_run(tokens: &[Token], start: usize, end: usize) -> Result<RunModel, String> {
+/// The run at tokens `start..=end`. In a tracked deletion (`removed`) all of its content is
+/// zero-width and kept verbatim, as the reader does not count it as text.
+fn parse_run(
+    tokens: &[Token],
+    start: usize,
+    end: usize,
+    removed: bool,
+) -> Result<RunModel, String> {
     let mut run = RunModel {
         start,
         end,
@@ -842,6 +849,8 @@ fn parse_run(tokens: &[Token], start: usize, end: usize) -> Result<RunModel, Str
             let kind = if tag_is(name, "rPr") {
                 run.rpr = Some((j, child_end));
                 None
+            } else if removed {
+                Some(AtomKind::Opaque)
             } else if tag_is(name, "t") {
                 let mut text = String::new();
                 for tok in &tokens[j + 1..child_end] {
@@ -989,8 +998,13 @@ fn apply_change(
     // 1. Build the run model
     let mut runs: Vec<RunModel> = Vec::new();
     let mut ppr: Option<(usize, usize)> = None;
+    // Last token of the tracked deletion (or move source) being walked: its runs are not text
+    let mut removed_until: Option<usize> = None;
     let mut i = 1;
     while i < content_end {
+        if removed_until.is_some_and(|last| i > last) {
+            removed_until = None;
+        }
         if let Some(name) = element_name(&tokens[i]) {
             let end = element_end(&tokens, i);
             if tag_is(name, "pPr") && ppr.is_none() && runs.is_empty() {
@@ -998,8 +1012,14 @@ fn apply_change(
                 i = end + 1;
                 continue;
             }
+            if removed_until.is_none()
+                && (tag_is(name, "del") || tag_is(name, "moveFrom"))
+                && matches!(tokens[i].ev, Event::Start(_))
+            {
+                removed_until = Some(end);
+            }
             if tag_is(name, "r") {
-                runs.push(parse_run(&tokens, i, end)?);
+                runs.push(parse_run(&tokens, i, end, removed_until.is_some())?);
                 i = end + 1;
                 continue;
             }

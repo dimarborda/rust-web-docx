@@ -176,10 +176,20 @@ work.done();
 View-only: never saved or printed. Use `color` to distinguish several agents and `ttl` to expire.
 `setHighlightPending({ fields: true })` highlights what is still pending.
 
+## Reviewing tracked changes
+
+```js
+const changes = editor.revisions();            // [{ id, kind, author, date, paragraph, offset, length, text }]
+editor.acceptRevision(changes[0].id);          // or rejectRevision; one undo step each
+editor.acceptAllRevisions({ author: 'Ana' });  // or rejectAllRevisions
+```
+
+Deleted text is drawn struck through but is not part of paragraph text or offsets.
+
 ## Events
 
 `load`, `change`, `selectionchange` (`detail.format`), `imageselect`, `readonlychange`, `message`
-(user-facing notices), `activity`. Save on `change`.
+(user-facing notices), `activity`, `revisionschange`. Save on `change`.
 
 ## Do and don't
 
@@ -188,8 +198,9 @@ View-only: never saved or printed. Use `color` to distinguish several agents and
   they keep the original formatting and handle every field syntax.
 - Don't build `.docx` XML yourself or unzip the file to edit it: use the API, which keeps the
   document lossless and undoable.
-- Don't assume Word section breaks, comments, tracked changes, multiple columns or grouped shapes
-  are editable: they are preserved but not drawn yet. Tables and images cannot go inside headers,
+- Don't assume Word section breaks, comments, multiple columns or grouped shapes are editable:
+  they are preserved but not drawn yet. Tracked changes are drawn and can be accepted or rejected
+  (`revisions()`), but edits do not create them yet. Tables and images cannot go inside headers,
   footers or text boxes.
 - Don't send the document anywhere from library code; if your app sends content to a model, that
   is the app's decision.

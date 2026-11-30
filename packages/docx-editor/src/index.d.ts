@@ -142,6 +142,27 @@ export interface ActivityHandle {
   reveal(): boolean;
 }
 
+/** A tracked change (Word's Track Changes), as `revisions()` lists it */
+export interface RevisionInfo {
+  /** Pass it to `acceptRevision` / `rejectRevision` */
+  id: string;
+  kind:
+    | 'insert' | 'delete' | 'moveFrom' | 'moveTo'
+    | 'format' | 'paragraphFormat' | 'paragraphInsert' | 'paragraphDelete'
+    | 'rowInsert' | 'rowDelete';
+  author: string;
+  /** ISO date written by the program that made the change, when it wrote one */
+  date?: string;
+  /** Paragraph the change is in (for a row, its first paragraph) */
+  paragraph: number;
+  /** Characters of the paragraph text it covers. Deleted text is not part of the paragraph's
+   *  text: it sits at `offset` with `length` 0 */
+  offset: number;
+  length: number;
+  /** Inserted or deleted text; empty for formatting, paragraph marks and rows */
+  text: string;
+}
+
 export interface ActivityInfo {
   id: string;
   /** `work`: from `markActivity()`; `flash`: a change made from code a moment ago */
@@ -433,6 +454,12 @@ export interface DocxEditorOptions {
    * highlights the `{{fields}}` too. See `setHighlightPending`
    */
   highlightPending?: boolean | { fields?: boolean };
+  /**
+   * Draw tracked changes (default true): inserted text underlined and deleted text struck
+   * through in the author's color, with a bar in the margin. false shows the text as if every
+   * change were accepted. See `setShowRevisions`
+   */
+  showRevisions?: boolean;
 }
 
 export interface DocxEditorEventMap {
@@ -446,6 +473,8 @@ export interface DocxEditorEventMap {
   message: CustomEvent<{ message: string; error: boolean }>;
   /** Activity marks appeared, moved or went away */
   activity: CustomEvent<{ activities: ActivityInfo[] }>;
+  /** The tracked changes are not the same as before (open, edit, undo, accept, reject) */
+  revisionschange: CustomEvent<{ revisions: RevisionInfo[] }>;
 }
 
 export class DocxEditor extends EventTarget {
@@ -778,6 +807,28 @@ export class DocxEditor extends EventTarget {
    * disables its editing buttons. Calls from code still change the document.
    */
   setReadOnly(readOnly?: boolean): void;
+
+  /** Tracked changes of the document, tables, text boxes, headers and footers, in order */
+  revisions(): RevisionInfo[];
+  /** The tracked change at `position` (default: the caret), or null */
+  revisionAt(position?: TextPosition): RevisionInfo | null;
+  /** Accepts change `id`: inserted text stays, deleted text goes. One undo step */
+  acceptRevision(id: string): { caret: TextPosition };
+  /** Rejects change `id`: text and formatting go back to what they were. One undo step */
+  rejectRevision(id: string): { caret: TextPosition };
+  /** Accepts every change, or only those of `author`, as one undo step */
+  acceptAllRevisions(options?: { author?: string }): { count: number };
+  /** Rejects every change, or only those of `author`, as one undo step */
+  rejectAllRevisions(options?: { author?: string }): { count: number };
+  /** Selects the next change after the caret; null when none is left */
+  nextRevision(): RevisionInfo | null;
+  /** Selects the change before the caret; null when none is left */
+  previousRevision(): RevisionInfo | null;
+  /** Whether tracked changes are drawn (see `showRevisions`) */
+  readonly showRevisions: boolean;
+  /** Draws the changes, or shows the text as if all were accepted; the document is not changed */
+  setShowRevisions(show?: boolean): void;
+
   /** Focuses the editor; when there is no caret yet it goes to the start of the document */
   focus(): void;
   destroy(): void;
@@ -794,7 +845,9 @@ export type ToolbarItem =
   | 'undo' | 'redo' | 'style' | 'font' | 'fontSize'
   | 'bold' | 'italic' | 'underline' | 'strike' | 'superscript' | 'subscript' | 'color' | 'highlight' | 'clearFormat'
   | 'left' | 'center' | 'right' | 'both' | 'lineSpacing'
-  | 'bulletList' | 'numberedList' | 'outdent' | 'indent' | 'imageWrap' | 'zoom' | '|';
+  | 'bulletList' | 'numberedList' | 'outdent' | 'indent' | 'imageWrap'
+  | 'prevChange' | 'nextChange' | 'acceptChange' | 'rejectChange' | 'acceptAllChanges'
+  | 'zoom' | '|';
 
 export const DEFAULT_TOOLBAR_ITEMS: ToolbarItem[];
 

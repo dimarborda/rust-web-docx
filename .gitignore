@@ -31,6 +31,8 @@ dist/
 examples/*
 !examples/README.md
 *.docx
+# Synthetic documents the package tests open (no real content)
+!packages/docx-editor/test/fixtures/*.docx
 *.doc
 *.dotx
 *.dot

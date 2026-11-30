@@ -81,6 +81,8 @@ pub struct DocxSession {
     measure_cache: HashMap<String, f64>,
     /// Hash of each page's render commands from the last layout sent to the frontend
     page_hashes: Vec<u64>,
+    /// Tracked changes are drawn (Word's "All Markup") rather than shown as if accepted
+    show_revisions: bool,
 }
 
 /// Runs `f` with a measurer: the JS callback behind the session's measurement cache, or
@@ -185,6 +187,7 @@ impl DocxSession {
             modifier,
             layout: None,
             measure_cache: HashMap::new(),
+            show_revisions: true,
             page_hashes: Vec::new(),
         })
     }
@@ -198,6 +201,7 @@ impl DocxSession {
             modifier,
             layout: None,
             measure_cache: HashMap::new(),
+            show_revisions: true,
             page_hashes: Vec::new(),
         })
     }
@@ -215,6 +219,7 @@ impl DocxSession {
             modifier,
             layout: None,
             measure_cache: HashMap::new(),
+            show_revisions: true,
             page_hashes: Vec::new(),
         })
     }
@@ -243,6 +248,7 @@ impl DocxSession {
         let layout = with_measurer(&mut self.measure_cache, measure, |m| {
             LayoutEngine::new()
                 .with_images(inputs.body_images.clone())
+                .with_revisions(self.show_revisions)
                 .compute_layout_with(
                     &elements,
                     &inputs.background_color,
@@ -535,6 +541,74 @@ impl DocxSession {
         };
         self.modifier.set_selection_after(Some(to_json(&caret)?));
         to_json(&serde_json::json!({ "count": count, "caret": caret }))
+    }
+
+    // ---------- Tracked changes ----------
+
+    /// Every tracked change, in document order:
+    /// `[{ id, kind, author, date?, paragraph, offset, length, text }]`
+    #[wasm_bindgen]
+    pub fn revisions_json(&self) -> Result<String, JsValue> {
+        to_json(
+            &self
+                .modifier
+                .revisions()
+                .map_err(|e| JsValue::from_str(&e))?,
+        )
+    }
+
+    /// Accepts (`accept`) or rejects the change `id`, as one undo step. Returns `{ caret }`.
+    #[wasm_bindgen]
+    pub fn resolve_revision(
+        &mut self,
+        id: &str,
+        accept: bool,
+        selection_before: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.modifier.checkpoint(selection_before);
+        let (paragraph, offset) = self
+            .modifier
+            .resolve_revision(id, accept)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let left = self
+            .modifier
+            .extract_paragraphs()
+            .map(|p| p.len())
+            .unwrap_or(1);
+        let caret = TextPosition {
+            paragraph: if paragraph >= docx_parser::TEXT_BOX_BASE {
+                paragraph
+            } else {
+                paragraph.min(left.saturating_sub(1))
+            },
+            offset,
+        };
+        self.modifier.set_selection_after(Some(to_json(&caret)?));
+        to_json(&serde_json::json!({ "caret": caret }))
+    }
+
+    /// Accepts or rejects every change, or only those of `author`, as one undo step.
+    /// Returns `{ count }`.
+    #[wasm_bindgen]
+    pub fn resolve_all_revisions(
+        &mut self,
+        accept: bool,
+        author: Option<String>,
+        selection_before: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.modifier.checkpoint(selection_before.clone());
+        let count = self
+            .modifier
+            .resolve_all_revisions(accept, author.as_deref())
+            .map_err(|e| JsValue::from_str(&e))?;
+        self.modifier.set_selection_after(selection_before);
+        to_json(&serde_json::json!({ "count": count }))
+    }
+
+    /// Draws tracked changes (`true`, default) or shows the text as if all were accepted
+    #[wasm_bindgen]
+    pub fn set_show_revisions(&mut self, show: bool) {
+        self.show_revisions = show;
     }
 
     /// Moves the blocks from paragraph `from` to `to` (included) in front of paragraph `before`

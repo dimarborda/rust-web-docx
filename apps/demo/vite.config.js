@@ -70,7 +70,7 @@ Each package ships an AGENTS.md next to its package.json; import it from your pr
 ## Docs
 
 - [docx-editor API](${REPO}/docs/docx-editor/en/api.md)
-- [docx-editor guides](${REPO}/docs/docx-editor/en/guides.md): markers, sections, tables, PDF, images
+- [docx-editor guides](${REPO}/docs/docx-editor/en/guides.md): markers, sections, tables, tracked changes, PDF, images
 - [docx-editor integrations](${REPO}/docs/docx-editor/en/integrations.md): React, Next.js, Tauri, CSP
 - [xlsx-editor component](${REPO}/docs/xlsx-editor/en/component.md)
 - [xlsx-editor engine](${REPO}/docs/xlsx-editor/en/engine.md)
