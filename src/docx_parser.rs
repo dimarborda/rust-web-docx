@@ -1243,6 +1243,8 @@ pub use paragraph_format::StyleEntry;
 mod revisions;
 #[path = "table_edit.rs"]
 mod table_edit;
+#[path = "track_changes.rs"]
+mod track_changes;
 pub use image_edit::ImageUpdate;
 pub use insert_objects::{CellImage, NewCell, NewImage, NewTable, TextBoxContent, TextBoxImage};
 pub use revisions::RevisionInfo;
@@ -1298,6 +1300,8 @@ pub struct DocxModifier {
     revision: u64,
     parts_revision: u64,
     cache: RefCell<ModelCache>,
+    /// Track changes mode: who edits are recorded under (`None` = edits change the text)
+    tracking: Option<track_changes::Tracker>,
 }
 
 /// Inputs of the page layout besides the body content
@@ -1388,6 +1392,7 @@ impl DocxModifier {
             revision: 0,
             parts_revision: 0,
             cache: RefCell::new(ModelCache::default()),
+            tracking: None,
             styles,
             package,
             background_color: bg_color,
@@ -1518,6 +1523,9 @@ impl DocxModifier {
         let (first, second) = split_paragraph(&xml[range.clone()], &self.styles, offset)?;
         xml.replace_range(range, &(first + &second));
         self.put_file(part, xml.into_bytes());
+        if self.tracking.is_some() {
+            self.track_inserted_mark(index)?;
+        }
         Ok(())
     }
 
@@ -1530,6 +1538,9 @@ impl DocxModifier {
         p2: usize,
         o2: usize,
     ) -> Result<(), String> {
+        if self.tracking.is_some() {
+            return self.track_delete_range(p1, o1, p2, o2, false);
+        }
         if p1 == p2 {
             return self.replace_paragraph_range(p1, o1, o2, "").map(|_| ());
         }
@@ -1593,6 +1604,18 @@ impl DocxModifier {
         offset: usize,
         paragraphs: &[NewParagraph],
     ) -> Result<(usize, (usize, usize)), String> {
+        self.insert_paragraphs_before(index, offset, paragraphs, false)
+    }
+
+    /// `insert_paragraphs`; with `keep_after`, the paragraph at the position stays a paragraph
+    /// of its own even when the position is its end (the new ones go in front of it)
+    pub(crate) fn insert_paragraphs_before(
+        &mut self,
+        index: usize,
+        offset: usize,
+        paragraphs: &[NewParagraph],
+        keep_after: bool,
+    ) -> Result<(usize, (usize, usize)), String> {
         if paragraphs.is_empty() {
             return Err("No hay párrafos para insertar.".to_string());
         }
@@ -1603,7 +1626,7 @@ impl DocxModifier {
         let len = current.chars().count();
         let offset = offset.min(len);
         let break_before = offset > 0;
-        let break_after = offset < len;
+        let break_after = offset < len || keep_after;
 
         // A line break inside one paragraph travels as U+000B (Word's Shift+Enter)
         let lines: Vec<String> = paragraphs
@@ -1663,6 +1686,9 @@ impl DocxModifier {
         o2: usize,
         text: &str,
     ) -> Result<(usize, usize), String> {
+        if self.tracking.is_some() {
+            return self.track_replace_range(p1, o1, p2, o2, text);
+        }
         let ((p1, o1), (p2, o2)) = if (p2, o2) < (p1, o1) {
             ((p2, o2), (p1, o1))
         } else {
@@ -1844,6 +1870,9 @@ impl DocxModifier {
         &mut self,
         rules: &[ReplaceRule],
     ) -> Result<(usize, Vec<String>), String> {
+        if self.tracking.is_some() {
+            return self.track_replace_rules(rules);
+        }
         let mut target_files: Vec<String> = self
             .package
             .parts()
@@ -1893,6 +1922,10 @@ impl DocxModifier {
         end: usize,
         text: &str,
     ) -> Result<bool, String> {
+        if self.tracking.is_some() {
+            self.track_paragraph_range(index, start, end, text)?;
+            return Ok(true);
+        }
         let (part, mut xml, range) = self.paragraph_in_part(index)?;
         let edited = edit_paragraph_range(&xml[range.clone()], &self.styles, start, end, text)?;
         xml.replace_range(range, &edited);
@@ -1949,6 +1982,25 @@ impl DocxModifier {
 
     /// Applies minimal edits to body paragraphs, preserving everything the editor doesn't model
     fn edit_body_paragraphs(&mut self, edits: &[ParagraphEdit]) -> Result<usize, String> {
+        if self.tracking.is_some() {
+            // The text changes are tracked; formatting and alignment are applied as they are
+            for edit in edits {
+                self.track_paragraph_text(edit.index, edit.text)?;
+                if edit.formats.is_some() || edit.align.is_some() {
+                    let (part, mut xml, range) = self.paragraph_in_part(edit.index)?;
+                    let edited = edit_paragraph(
+                        &xml[range.clone()],
+                        &self.styles,
+                        edit.text,
+                        edit.formats.as_deref(),
+                        edit.align,
+                    )?;
+                    xml.replace_range(range, &edited);
+                    self.put_file(part, xml.into_bytes());
+                }
+            }
+            return Ok(edits.len());
+        }
         if edits.iter().any(|e| e.index >= TEXT_BOX_BASE) {
             // A text box paragraph lies inside its anchor paragraph, and header and footer
             // paragraphs live in their own parts: edit one at a time, finding each again
@@ -2002,6 +2054,10 @@ impl DocxModifier {
     ) -> Result<bool, String> {
         let mut xml = self.get_file_string("word/document.xml")?;
         let ranges = table_cell_paragraph_ranges(&xml, table_index, row, col)?;
+        if self.tracking.is_some() {
+            self.track_cell_text(&ranges, new_text)?;
+            return Ok(true);
+        }
         self.replace_cell_text(&mut xml, &ranges, new_text)?;
         self.put_file("word/document.xml".to_string(), xml.into_bytes());
         Ok(true)

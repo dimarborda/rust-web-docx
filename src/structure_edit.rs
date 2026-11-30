@@ -171,6 +171,13 @@ impl DocxModifier {
                     .to_string(),
             );
         }
+        if self.tracking.is_some() {
+            // The new paragraphs go in front; the old ones stay, marked as deleted
+            let (first, caret) = self.insert_paragraphs_before(from, 0, items, true)?;
+            let shift = items.len();
+            self.track_delete_range(from + shift, 0, to + shift, usize::MAX, true)?;
+            return Ok((first, caret));
+        }
         xml.replace_range(start..end, "<w:p/>");
         self.put_file("word/document.xml".to_string(), xml.into_bytes());
         self.insert_paragraphs(from, 0, items)
@@ -226,6 +233,11 @@ impl DocxModifier {
         let mut xml = self.get_file_string("word/document.xml")?;
         let ranges = body_paragraph_ranges(&xml)?;
         let range = Self::whole_block_range(&xml, &ranges, from, to)?;
+        if self.tracking.is_some() {
+            // Marked as deleted: the paragraphs stay until the change is accepted
+            self.track_delete_range(from, 0, to, usize::MAX, true)?;
+            return Ok(to - from + 1);
+        }
         xml.replace_range(range, "");
         let xml = with_final_paragraph(xml)?;
         self.put_file("word/document.xml".to_string(), xml.into_bytes());
