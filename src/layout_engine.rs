@@ -62,6 +62,9 @@ pub struct TextRun {
     /// Vertical shift of the baseline in px (negative raises superscript, positive lowers subscript)
     #[serde(default, skip_serializing_if = "is_zero")]
     pub baseline_shift: f64,
+    /// Part of a tracked change (inserted, deleted or reformatted text)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revised: bool,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -213,6 +216,9 @@ pub struct LayoutEngine {
     pub page_height: f64,
     /// Pixels (data URLs) of the body's pictures by relationship id
     images: HashMap<String, String>,
+    /// Draw tracked changes (Word's "All Markup"); without them the text reads as if every
+    /// change were accepted ("No Markup")
+    show_revisions: bool,
 }
 
 impl Default for LayoutEngine {
@@ -227,12 +233,19 @@ impl LayoutEngine {
             page_width: PAGE_WIDTH,
             page_height: PAGE_HEIGHT,
             images: HashMap::new(),
+            show_revisions: true,
         }
     }
 
     /// Provides the pixels of the body's pictures (relationship id → data URL)
     pub fn with_images(mut self, images: HashMap<String, String>) -> Self {
         self.images = images;
+        self
+    }
+
+    /// Whether tracked changes are drawn (default) or the text shows as if all were accepted
+    pub fn with_revisions(mut self, show: bool) -> Self {
+        self.show_revisions = show;
         self
     }
 
@@ -274,6 +287,53 @@ impl LayoutEngine {
         watermark_opacity: f64,
         measurer: &mut dyn TextMeasurer,
     ) -> DocumentLayout {
+        // "No Markup": the same layout over a copy without the tracked changes
+        let (final_elements, final_hf);
+        let (elements, header_footer) = if self.show_revisions {
+            (elements, header_footer)
+        } else {
+            let mut els = elements.to_vec();
+            strip_revisions(&mut els);
+            let mut hf = header_footer.clone();
+            for part in [&mut hf.header, &mut hf.footer] {
+                strip_revisions(part);
+            }
+            for part in [&mut hf.first_header, &mut hf.first_footer]
+                .into_iter()
+                .flatten()
+            {
+                strip_revisions(part);
+            }
+            for s in hf.sections.iter_mut() {
+                strip_revisions(&mut s.header);
+                strip_revisions(&mut s.footer);
+                for part in [
+                    &mut s.first_header,
+                    &mut s.first_footer,
+                    &mut s.even_header,
+                    &mut s.even_footer,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    strip_revisions(part);
+                }
+            }
+            final_elements = els;
+            final_hf = hf;
+            (&final_elements[..], &final_hf)
+        };
+        // Authors keep their color while the page lives: accepting the only change of the
+        // first author must not repaint everyone else's
+        let authors = revision_authors(elements, header_footer);
+        REVISION_AUTHORS.with(|known| {
+            let mut known = known.borrow_mut();
+            for a in authors {
+                if !known.contains(&a) {
+                    known.push(a);
+                }
+            }
+        });
         let page_w = page_setup.width.max(320.0);
         let page_h = page_setup.height.max(400.0);
         let margin_left = page_setup.margin_left.max(20.0);
@@ -678,6 +738,11 @@ fn substitute_fields(p: &mut ParagraphInfo, page: usize, total: usize) {
             .or_else(|| chars.get(start.wrapping_sub(1)))
             .map_or(0, |c| c.1);
         chars.splice(start..end, value.chars().map(|c| (c, run)));
+        // Deleted text after the field moves with the new length of its value
+        let grown = value.chars().count() as isize - (end - start) as isize;
+        for d in p.deleted.iter_mut().filter(|d| d.offset >= end) {
+            d.offset = d.offset.saturating_add_signed(grown);
+        }
     }
     for (i, r) in p.runs.iter_mut().enumerate() {
         r.text = chars.iter().filter(|c| c.1 == i).map(|c| c.0).collect();
@@ -2194,6 +2259,44 @@ fn push_line_items(items: &mut Vec<RenderCommand>, b: &ParagraphBox, idx: usize,
         });
     }
 
+    // Text removed by tracked deletions: drawn, but outside the caret's lines (`line: None`)
+    for d in &lb.line.deleted {
+        items.push(RenderCommand::Text {
+            text: d.text.clone(),
+            x: d.x,
+            y: baseline_y,
+            width: d.width,
+            height: lb.height,
+            font_size: d.font_size.unwrap_or(b.font_size),
+            font_family: b.font_family.clone(),
+            font_weight: if d.bold { "700" } else { "400" }.to_string(),
+            font_style: if d.italic { "italic" } else { "normal" }.to_string(),
+            color: d.color.clone(),
+            align: "left".to_string(),
+            paragraph_index: b.p.index,
+            line_index: idx,
+            is_last_line: false,
+            max_width: d.width,
+            runs: vec![d.clone()],
+            line: None,
+        });
+    }
+
+    // Change bar in the left margin, as Word marks lines with tracked changes
+    let paragraph_changed =
+        b.p.format_revision.is_some() || (b.p.mark_revision.is_some() && lb.line.is_last_line);
+    if lb.line.changed || paragraph_changed {
+        let x = b.left - 10.0;
+        items.push(RenderCommand::Line {
+            x1: x,
+            y1: top,
+            x2: x,
+            y2: top + lb.height,
+            color: "#5F6368".to_string(),
+            line_width: 1.25,
+        });
+    }
+
     // List number / bullet, drawn in the hanging indent of the first line
     if idx == 0 {
         if let (Some(label), Some(geo)) = (b.p.list_label.as_ref(), b.label.as_ref()) {
@@ -2545,6 +2648,10 @@ struct LayoutLine {
     pub runs: Vec<TextRun>,
     /// Pictures in line with the text drawn on this line
     pub images: Vec<LineImage>,
+    /// Text removed by tracked deletions on this line, placed where it was
+    pub deleted: Vec<TextRun>,
+    /// The line holds a tracked change (Word marks it with a bar in the margin)
+    pub changed: bool,
 }
 
 /// An inline picture placed on a line: index in the paragraph's pictures and its box
@@ -2580,6 +2687,8 @@ struct LayoutSegment {
     strike: bool,
     highlight: Option<String>,
     baseline_shift: f64,
+    /// Part of a tracked change
+    revised: bool,
 }
 
 enum AtomicUnit {
@@ -2590,10 +2699,149 @@ enum AtomicUnit {
     Word(Vec<LayoutSegment>),
     /// Inline picture (index in the paragraph's pictures)
     Image(usize),
+    /// Text a tracked deletion removed: takes room on the line but no characters
+    Deleted(LayoutSegment),
 }
 
 /// Size of superscript and subscript text relative to the run's size
 const SCRIPT_SCALE: f64 = 2.0 / 3.0;
+
+/// Colors of tracked changes, one per author in the order they appear in the document (as
+/// Word does): the first eight authors always get clearly different colors
+const REVISION_PALETTE: [&str; 8] = [
+    "#C62828", "#1565C0", "#2E7D32", "#6A1B9A", "#E65100", "#00838F", "#5D4037", "#AD1457",
+];
+
+thread_local! {
+    /// Authors seen in this page (thread), in order of appearance; it only grows
+    static REVISION_AUTHORS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Color of an author's tracked changes in the layout being computed
+pub fn revision_color(author: &str) -> &'static str {
+    let place = REVISION_AUTHORS.with(|a| a.borrow().iter().position(|x| x == author));
+    let index = place.unwrap_or_else(|| {
+        // An author the document does not list (a layout built by hand): a stable color
+        author.bytes().fold(0usize, |h, b| {
+            h.wrapping_mul(31).wrapping_add(usize::from(b))
+        })
+    });
+    REVISION_PALETTE[index % REVISION_PALETTE.len()]
+}
+
+/// Authors of the tracked changes in `elements` and then in the headers and footers, in the
+/// order they appear
+fn revision_authors(elements: &[DocumentElement], hf: &HeaderFooterInfo) -> Vec<String> {
+    let mut authors: Vec<String> = Vec::new();
+    let mut add = |a: &str| {
+        if !authors.iter().any(|x| x == a) {
+            authors.push(a.to_string());
+        }
+    };
+    fn visit(p: &ParagraphInfo, add: &mut dyn FnMut(&str)) {
+        let mut deleted = p.deleted.iter().peekable();
+        let mut offset = 0;
+        for r in &p.runs {
+            while let Some(d) = deleted.next_if(|d| d.offset <= offset) {
+                add(&d.revision.author);
+            }
+            if let Some(rev) = r.revision.as_ref().or(r.format_revision.as_ref()) {
+                add(&rev.author);
+            }
+            offset += r.text.chars().count();
+        }
+        deleted.for_each(|d| add(&d.revision.author));
+        for img in &p.images {
+            if let Some(tb) = &img.text_box {
+                tb.paragraphs.iter().for_each(|inner| visit(inner, add));
+            }
+        }
+    }
+    let mut walk = |els: &[DocumentElement]| {
+        for el in els {
+            match el {
+                DocumentElement::Paragraph(p) => visit(p, &mut add),
+                DocumentElement::Table(t) => t
+                    .rich_rows
+                    .iter()
+                    .flat_map(|row| row.cells.iter())
+                    .flat_map(|cell| cell.paragraphs.iter())
+                    .for_each(|p| visit(p, &mut add)),
+            }
+        }
+    };
+    walk(elements);
+    for part in hf.all_parts() {
+        walk(part);
+    }
+    authors
+}
+
+/// Removes the tracked changes from what is drawn: inserted text shows as plain text and
+/// deleted text disappears, as if every change were accepted
+fn strip_revisions(elements: &mut [DocumentElement]) {
+    fn strip(p: &mut ParagraphInfo) {
+        p.deleted.clear();
+        p.mark_revision = None;
+        p.format_revision = None;
+        for r in p.runs.iter_mut() {
+            r.revision = None;
+            r.format_revision = None;
+        }
+        for img in p.images.iter_mut() {
+            if let Some(tb) = img.text_box.as_mut() {
+                tb.paragraphs.iter_mut().for_each(strip);
+            }
+        }
+    }
+    crate::docx_parser::for_each_paragraph_mut(elements, &mut strip);
+}
+
+/// Deleted text of a paragraph as layout pieces: one per word with the spaces after it, all
+/// at the offset of the deletion, struck through in the author's color
+fn deleted_segments(p: &ParagraphInfo, default_fs: f64) -> Vec<LayoutSegment> {
+    let mut out = Vec::new();
+    for d in &p.deleted {
+        let color = revision_color(&d.revision.author).to_string();
+        let font_size = d
+            .run
+            .font_size
+            .map(|pt| pt * PX_PER_PT)
+            .unwrap_or(default_fs);
+        let mut chunk = String::new();
+        let mut in_spaces = false;
+        let mut push = |text: String| {
+            out.push(LayoutSegment {
+                kind: SegmentKind::Text(text),
+                start: d.offset,
+                bold: d.run.bold,
+                italic: d.run.italic,
+                underline: false,
+                color: color.clone(),
+                font_size,
+                font_family: d.run.font_family.clone(),
+                href: None,
+                strike: true,
+                highlight: None,
+                baseline_shift: 0.0,
+                revised: true,
+            });
+        };
+        for ch in d.run.text.chars() {
+            if !ch.is_whitespace() && in_spaces {
+                push(std::mem::take(&mut chunk));
+                in_spaces = false;
+            }
+            in_spaces |= ch.is_whitespace();
+            chunk.push(ch);
+        }
+        if !chunk.is_empty() {
+            push(chunk);
+        }
+    }
+    out
+}
 
 /// Splits runs into words, spaces and breaks, remembering where each piece starts in the text
 fn extract_segments(runs: &[RunInfo], default_color: &str, default_fs: f64) -> Vec<LayoutSegment> {
@@ -2601,7 +2849,12 @@ fn extract_segments(runs: &[RunInfo], default_color: &str, default_fs: f64) -> V
     let mut pos = 0usize;
 
     for r in runs {
-        let color = css_color(&r.color, default_color);
+        // Inserted text is underlined in its author's color, as Word's "All Markup" shows it
+        let inserted = r.revision.as_ref();
+        let color = match inserted {
+            Some(rev) => revision_color(&rev.author).to_string(),
+            None => css_color(&r.color, default_color),
+        };
         // Word draws superscript and subscript at 2/3 of the size, raised by 1/3 of the full
         // size or lowered by about 1/7 (measured on Word's output)
         let full_fs = r.font_size.unwrap_or(default_fs);
@@ -2615,7 +2868,7 @@ fn extract_segments(runs: &[RunInfo], default_color: &str, default_fs: f64) -> V
             start,
             bold: r.bold,
             italic: r.italic,
-            underline: r.underline,
+            underline: r.underline || inserted.is_some(),
             color: color.clone(),
             font_size: fs,
             font_family: r.font_family.clone(),
@@ -2623,6 +2876,7 @@ fn extract_segments(runs: &[RunInfo], default_color: &str, default_fs: f64) -> V
             strike: r.strike,
             highlight: r.highlight.clone(),
             baseline_shift: shift,
+            revised: inserted.is_some() || r.format_revision.is_some(),
         };
         let mut text = String::new();
         let mut text_start = pos;
@@ -2745,6 +2999,7 @@ fn append_segment_to_runs(
             && last.strike == seg.strike
             && last.highlight == seg.highlight
             && last.baseline_shift == seg.baseline_shift
+            && last.revised == seg.revised
             && last.text != "\t"
             && last.start + last.text.chars().count() == seg.start
         {
@@ -2768,6 +3023,7 @@ fn append_segment_to_runs(
         strike: seg.strike,
         highlight: seg.highlight.clone(),
         baseline_shift: seg.baseline_shift,
+        revised: seg.revised,
     });
 }
 
@@ -2815,6 +3071,7 @@ fn layout_paragraph_lines(
         |idx: usize| (printable_width - line_indent(idx) - right_indent(idx)).max(min_width);
     let flush = |mut runs: Vec<TextRun>,
                  images: Vec<(usize, f64, usize)>,
+                 deleted: Vec<(f64, usize, TextRun)>,
                  line_w: f64,
                  idx: usize,
                  ends_paragraph_line: bool,
@@ -2852,7 +3109,12 @@ fn layout_paragraph_lines(
                 .iter()
                 .filter(|&&(_, _, before)| before == i)
                 .map(|&(k, _, _)| p.images[k].width)
-                .sum::<f64>();
+                .sum::<f64>()
+                + deleted
+                    .iter()
+                    .filter(|(_, before, _)| *before == i)
+                    .map(|(_, _, d)| d.width)
+                    .sum::<f64>();
             stretched.push(acc);
             r.x = cur + acc;
             acc += space_extra * spaces(r) as f64;
@@ -2870,7 +3132,17 @@ fn layout_paragraph_lines(
                 }
             })
             .collect();
+        let changed = !deleted.is_empty() || runs.iter().any(|r| r.revised);
+        let deleted = deleted
+            .into_iter()
+            .map(|(rel_x, runs_before, mut d)| {
+                d.x = x + rel_x + stretched[runs_before];
+                d
+            })
+            .collect();
         LayoutLine {
+            deleted,
+            changed,
             text: runs.iter().map(|r| r.text.as_str()).collect(),
             x,
             width: line_w,
@@ -2898,8 +3170,9 @@ fn layout_paragraph_lines(
     inline.sort();
 
     let total_chars = p.text.chars().count();
-    if p.text.trim().is_empty() && p.runs.is_empty() && inline.is_empty() {
+    if p.text.trim().is_empty() && p.runs.is_empty() && inline.is_empty() && p.deleted.is_empty() {
         return vec![flush(
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             0.0,
@@ -2940,15 +3213,20 @@ fn layout_paragraph_lines(
         .map(|r| r.text.chars().count())
         .sum::<usize>();
 
-    let units = with_inline_images(
-        group_into_units(extract_segments(&source_runs, default_color, font_size)),
-        &inline,
+    let units = with_deleted(
+        with_inline_images(
+            group_into_units(extract_segments(&source_runs, default_color, font_size)),
+            &inline,
+        ),
+        deleted_segments(p, font_size),
     );
 
     let mut lines = Vec::new();
     let mut runs: Vec<TextRun> = Vec::new();
     // Pictures on the current line: (index in p.images, x from the line start, runs before it)
     let mut line_images: Vec<(usize, f64, usize)> = Vec::new();
+    // Deleted text on the current line: (x from the line start, runs before it, the text)
+    let mut line_deleted: Vec<(f64, usize, TextRun)> = Vec::new();
     // Runs before this count may not grow: a picture sits after them
     let mut barrier = 0usize;
     let mut line_w = 0.0;
@@ -2964,6 +3242,7 @@ fn layout_paragraph_lines(
             lines.push(flush(
                 std::mem::take(&mut runs),
                 std::mem::take(&mut line_images),
+                std::mem::take(&mut line_deleted),
                 line_w,
                 idx,
                 $ends,
@@ -2978,7 +3257,7 @@ fn layout_paragraph_lines(
 
     for unit in units {
         ended_with_break = false;
-        let has_content = !runs.is_empty() || !line_images.is_empty();
+        let has_content = !runs.is_empty() || !line_images.is_empty() || !line_deleted.is_empty();
         match unit {
             AtomicUnit::Newline(at) | AtomicUnit::PageBreak(at) => {
                 let page_break = matches!(unit, AtomicUnit::PageBreak(_));
@@ -3070,6 +3349,59 @@ fn layout_paragraph_lines(
                 barrier = runs.len();
                 just_wrapped = false;
             }
+            AtomicUnit::Deleted(seg) => {
+                // Deleted text breaks lines like a word, but has no characters of its own
+                let SegmentKind::Text(ref text) = seg.kind else {
+                    continue;
+                };
+                let at = seg.start.min(total_chars);
+                let spaces: Vec<(String, LayoutSegment, f64)> = if has_content || !just_wrapped {
+                    pending_spaces
+                        .drain(..)
+                        .filter_map(|sp| match sp.kind {
+                            SegmentKind::Space(ref s) => {
+                                let w = seg_width(m, &sp, s, family_css);
+                                Some((s.clone(), sp, w))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                pending_spaces.clear();
+                let spaces_w: f64 = spaces.iter().map(|(_, _, w)| w).sum();
+                let w = seg_width(m, &seg, text, family_css);
+                if line_w + spaces_w + w > max_width(idx) && has_content {
+                    new_line!(false, false, at);
+                    line_start = at;
+                } else {
+                    for (s, sp, sw) in &spaces {
+                        append_segment_to_runs(&mut runs, s, sp, *sw, barrier);
+                        line_w += sw;
+                    }
+                }
+                line_deleted.push((
+                    line_w,
+                    runs.len(),
+                    TextRun {
+                        text: text.clone(),
+                        bold: seg.bold,
+                        italic: seg.italic,
+                        color: seg.color.clone(),
+                        font_size: Some(seg.font_size),
+                        font_family: seg.font_family.clone(),
+                        width: w,
+                        start: at,
+                        strike: true,
+                        revised: true,
+                        ..Default::default()
+                    },
+                ));
+                line_w += w;
+                barrier = runs.len();
+                just_wrapped = false;
+            }
             AtomicUnit::Word(word_segs) => {
                 let word_start = word_segs.first().map_or(line_start, |s| s.start);
                 let pieces: Vec<(String, LayoutSegment, f64)> = word_segs
@@ -3124,7 +3456,9 @@ fn layout_paragraph_lines(
                             let text = ch.to_string();
                             let w = seg_width(m, seg, &text, family_css);
                             if line_w + w > max_width(idx)
-                                && (!runs.is_empty() || !line_images.is_empty())
+                                && (!runs.is_empty()
+                                    || !line_images.is_empty()
+                                    || !line_deleted.is_empty())
                             {
                                 new_line!(false, false, offset);
                                 line_start = offset;
@@ -3142,14 +3476,18 @@ fn layout_paragraph_lines(
             }
         }
         if let Some(last) = lines.last() {
-            if !last.is_last_line && runs.is_empty() && line_images.is_empty() {
+            if !last.is_last_line
+                && runs.is_empty()
+                && line_images.is_empty()
+                && line_deleted.is_empty()
+            {
                 just_wrapped = true;
             }
         }
     }
 
     // Trailing spaces stay on the last line (they are visible to the caret)
-    let has_content = !runs.is_empty() || !line_images.is_empty();
+    let has_content = !runs.is_empty() || !line_images.is_empty() || !line_deleted.is_empty();
     for sp in pending_spaces.drain(..) {
         if let SegmentKind::Space(ref s) = sp.kind {
             if has_content || !just_wrapped {
@@ -3159,11 +3497,17 @@ fn layout_paragraph_lines(
             }
         }
     }
-    if !runs.is_empty() || !line_images.is_empty() || ended_with_break || lines.is_empty() {
+    if !runs.is_empty()
+        || !line_images.is_empty()
+        || !line_deleted.is_empty()
+        || ended_with_break
+        || lines.is_empty()
+    {
         // A paragraph ending in a manual break still shows an (empty) last line
         lines.push(flush(
             runs,
             line_images,
+            line_deleted,
             line_w,
             idx,
             true,
@@ -3180,7 +3524,74 @@ fn unit_start(unit: &AtomicUnit) -> usize {
         AtomicUnit::Newline(at) | AtomicUnit::PageBreak(at) | AtomicUnit::Tab(at) => *at,
         AtomicUnit::Spaces(segs) | AtomicUnit::Word(segs) => segs.first().map_or(0, |s| s.start),
         AtomicUnit::Image(_) => 0,
+        AtomicUnit::Deleted(seg) => seg.start,
     }
+}
+
+/// Puts each piece of deleted text at its offset. A deletion inside a word splits the word
+/// there, so "Hel[lo]p" shows the struck-through "lo" between "Hel" and "p".
+fn with_deleted(units: Vec<AtomicUnit>, mut deleted: Vec<LayoutSegment>) -> Vec<AtomicUnit> {
+    if deleted.is_empty() {
+        return units;
+    }
+    // Stable: pieces at the same offset keep the document order
+    deleted.sort_by_key(|d| d.start);
+    let mut next = deleted.into_iter().peekable();
+    let mut out = Vec::with_capacity(units.len());
+    for unit in units {
+        let AtomicUnit::Word(segs) = unit else {
+            let start = unit_start(&unit);
+            while let Some(d) = next.next_if(|d| d.start <= start) {
+                out.push(AtomicUnit::Deleted(d));
+            }
+            out.push(unit);
+            continue;
+        };
+        let mut part: Vec<LayoutSegment> = Vec::new();
+        for mut seg in segs {
+            loop {
+                while let Some(d) = next.next_if(|d| d.start <= seg.start) {
+                    if !part.is_empty() {
+                        out.push(AtomicUnit::Word(std::mem::take(&mut part)));
+                    }
+                    out.push(AtomicUnit::Deleted(d));
+                }
+                let len = match &seg.kind {
+                    SegmentKind::Text(t) => t.chars().count(),
+                    _ => 0,
+                };
+                match next.peek() {
+                    // A deletion inside this piece of text: split it there
+                    Some(d) if d.start < seg.start + len => {
+                        let cut = d.start - seg.start;
+                        let SegmentKind::Text(t) = &seg.kind else {
+                            unreachable!()
+                        };
+                        let head: String = t.chars().take(cut).collect();
+                        let tail: String = t.chars().skip(cut).collect();
+                        part.push(LayoutSegment {
+                            kind: SegmentKind::Text(head),
+                            ..seg.clone()
+                        });
+                        seg = LayoutSegment {
+                            kind: SegmentKind::Text(tail),
+                            start: seg.start + cut,
+                            ..seg
+                        };
+                    }
+                    _ => {
+                        part.push(seg);
+                        break;
+                    }
+                }
+            }
+        }
+        if !part.is_empty() {
+            out.push(AtomicUnit::Word(part));
+        }
+    }
+    out.extend(next.map(AtomicUnit::Deleted));
+    out
 }
 
 /// Puts each inline picture `(offset, index)` before the first unit starting at or after its

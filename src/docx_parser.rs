@@ -64,6 +64,65 @@ pub struct RunInfo {
     /// part's relationships; `None` outside a hyperlink or when the relationship is missing
     #[serde(default)]
     pub href: Option<String>,
+    /// The tracked insertion (`w:ins`) or move destination (`w:moveTo`) this run is part of
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<RevisionRef>,
+    /// Tracked formatting change of this run (`w:rPrChange`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_revision: Option<RevisionRef>,
+}
+
+/// A tracked change as written in the document: `w:ins`, `w:del`, `w:moveFrom`,
+/// `w:moveTo`, `w:rPrChange` or `w:pPrChange`
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct RevisionRef {
+    /// `w:id` as written
+    pub id: String,
+    /// "insert", "delete", "moveFrom", "moveTo", "format" (run) or "paragraphFormat"
+    pub kind: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+}
+
+impl RevisionRef {
+    pub(crate) fn from_element(e: &BytesStart, kind: &str) -> Self {
+        RevisionRef {
+            id: get_attr_value(e, "id").unwrap_or_default(),
+            kind: kind.to_string(),
+            author: get_attr_value(e, "author").unwrap_or_default(),
+            date: get_attr_value(e, "date"),
+        }
+    }
+
+    /// The change removes text: a deletion or the place text was moved from
+    pub fn removes(&self) -> bool {
+        self.kind == "delete" || self.kind == "moveFrom"
+    }
+}
+
+/// Text a tracked deletion removed. It is drawn struck through at `offset` of the paragraph
+/// text, but it is not part of `text`, `runs` or any offset the editor uses.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct DeletedText {
+    pub offset: usize,
+    pub run: RunInfo,
+    pub revision: RevisionRef,
+}
+
+/// Kind of revision element for a tag inside a paragraph, if it is one
+fn revision_kind(tag: impl AsRef<[u8]>) -> Option<&'static str> {
+    let tag = tag.as_ref();
+    [
+        ("ins", "insert"),
+        ("del", "delete"),
+        ("moveFrom", "moveFrom"),
+        ("moveTo", "moveTo"),
+    ]
+    .into_iter()
+    .find(|(t, _)| tag_is(tag, t))
+    .map(|(_, kind)| kind)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -135,6 +194,16 @@ pub struct ParagraphInfo {
     /// that show their last computed value
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<PageField>,
+    /// Text removed by tracked deletions, drawn but not part of `text`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<DeletedText>,
+    /// Tracked insertion or deletion of the paragraph mark (`w:pPr/w:rPr/w:ins|w:del`): a
+    /// deleted mark joins this paragraph with the next when accepted
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_revision: Option<RevisionRef>,
+    /// Tracked change of the paragraph's properties (`w:pPrChange`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_revision: Option<RevisionRef>,
 }
 
 /// A field whose value depends on the page it is drawn on
@@ -227,6 +296,9 @@ pub struct TableRowData {
     /// Grid columns skipped before the first cell (`w:gridBefore`)
     #[serde(default)]
     pub grid_before: usize,
+    /// Tracked insertion or deletion of the whole row (`w:trPr/w:ins|w:del`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<RevisionRef>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -1167,10 +1239,13 @@ mod paragraph_format;
 #[path = "structure_edit.rs"]
 mod structure_edit;
 pub use paragraph_format::StyleEntry;
+#[path = "revisions.rs"]
+mod revisions;
 #[path = "table_edit.rs"]
 mod table_edit;
 pub use image_edit::ImageUpdate;
 pub use insert_objects::{CellImage, NewCell, NewImage, NewTable, TextBoxContent, TextBoxImage};
+pub use revisions::RevisionInfo;
 pub use table_edit::TableSummary;
 
 /// A paragraph for `insert_paragraphs`: its text plus optional run formatting for the
@@ -1404,7 +1479,7 @@ impl DocxModifier {
     }
 
     /// The part holding paragraph `index` and the paragraph's own index in that part
-    fn locate(&self, index: usize) -> Result<(String, usize), String> {
+    pub(crate) fn locate(&self, index: usize) -> Result<(String, usize), String> {
         if index < HEADER_FOOTER_BASE {
             return Ok(("word/document.xml".to_string(), index));
         }
@@ -1426,7 +1501,7 @@ impl DocxModifier {
     }
 
     /// Paragraph `index` of whichever part holds it: (part name, part XML, byte range)
-    fn paragraph_in_part(
+    pub(crate) fn paragraph_in_part(
         &self,
         index: usize,
     ) -> Result<(String, String, std::ops::Range<usize>), String> {
@@ -2602,6 +2677,7 @@ pub fn parse_document_elements_with(xml: &str, styles: &StyleSheet) -> Vec<Docum
                         &ParaProps::default(),
                         &RunProps::default(),
                         Vec::new(),
+                        Vec::new(),
                     );
                     elements.push(DocumentElement::Paragraph(p));
                     p_index += 1;
@@ -2712,6 +2788,12 @@ pub fn parse_paragraph_with(
     let mut field_instr = String::new();
     let mut field_result: Option<usize> = None;
     let mut simple_field: Option<(String, usize)> = None;
+    // Tracked changes the reader is inside (`w:ins`, `w:del`, `w:moveFrom`, `w:moveTo`)
+    let mut revisions: Vec<RevisionRef> = Vec::new();
+    // Runs a tracked deletion removed, with the offset of the visible text they follow
+    let mut raw_deleted: Vec<(usize, RawRun)> = Vec::new();
+    let mut mark_revision: Option<RevisionRef> = None;
+    let mut format_revision: Option<RevisionRef> = None;
     let mut buf = Vec::new();
 
     loop {
@@ -2720,7 +2802,11 @@ pub fn parse_paragraph_with(
                 .iter()
                 .map(|r| r.text.chars().count())
                 .sum::<usize>()
-                + if in_r { run.text.chars().count() } else { 0 }
+                + if in_r && !run.deleted {
+                    run.text.chars().count()
+                } else {
+                    0
+                }
         };
         let (e, is_start) = match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => (e, true),
@@ -2750,8 +2836,10 @@ pub fn parse_paragraph_with(
             Ok(Event::End(ref e)) => {
                 let name = e.name();
                 let n = name.as_ref();
-                if tag_is(n, "t") {
+                if tag_is(n, "t") || tag_is(n, "delText") {
                     in_t = false;
+                } else if !in_ppr && revision_kind(n).is_some() {
+                    revisions.pop();
                 } else if tag_is(n, "instrText") {
                     in_instr = false;
                 } else if tag_is(n, "fldSimple") {
@@ -2767,7 +2855,12 @@ pub fn parse_paragraph_with(
                     }
                 } else if tag_is(n, "r") && in_r {
                     in_r = false;
-                    if !run.text.is_empty() {
+                    if run.deleted {
+                        if !run.text.is_empty() {
+                            let offset = chars_so_far(&raw_runs, &run, false);
+                            raw_deleted.push((offset, std::mem::take(&mut run)));
+                        }
+                    } else if !run.text.is_empty() {
                         raw_runs.push(std::mem::take(&mut run));
                     }
                 } else if tag_is(n, "hyperlink") {
@@ -2822,6 +2915,12 @@ pub fn parse_paragraph_with(
             }
             continue;
         }
+        // A tracked property change holds the *old* properties: record who changed them
+        if tag_is(n, "rPrChange") && in_r && in_rpr {
+            run.format_revision = Some(RevisionRef::from_element(&e, "format"));
+        } else if tag_is(n, "pPrChange") && in_ppr && !in_ppr_rpr {
+            format_revision = Some(RevisionRef::from_element(&e, "paragraphFormat"));
+        }
         // VML/objects may hold text boxes with their own paragraphs, and tracked property
         // changes hold the *old* properties: none of them belong to this paragraph
         if is_start
@@ -2874,8 +2973,11 @@ pub fn parse_paragraph_with(
                 }
             } else if tag_is(n, "rPr") {
                 in_rpr = is_start;
-            } else if tag_is(n, "t") {
+            } else if tag_is(n, "t") || (run.deleted && tag_is(n, "delText")) {
                 in_t = is_start;
+            } else if run.deleted && (tag_is(n, "tab") || tag_is(n, "br") || tag_is(n, "cr")) {
+                // Removed tabs and breaks are shown as a space in the struck-through text
+                run.text.push(' ');
             } else if tag_is(n, "tab") {
                 run.text.push('\t');
             } else if tag_is(n, "br") {
@@ -2893,6 +2995,9 @@ pub fn parse_paragraph_with(
                         reader.read_to_end_into(quick_xml::name::QName(&end_name), &mut skip_buf);
                 }
             } else if in_ppr_rpr {
+                if let Some(kind) = revision_kind(n) {
+                    mark_revision = Some(RevisionRef::from_element(&e, kind));
+                }
                 apply_rpr_element(&mut mark_rpr, &e, &styles.theme);
             } else if in_pbdr {
                 apply_border_element(&mut direct_ppr.borders, &e);
@@ -2909,10 +3014,21 @@ pub fn parse_paragraph_with(
             in_ppr = is_start;
         } else if tag_is(n, "hyperlink") && is_start {
             current_hyperlink = get_attr_value(&e, "id");
+        } else if let Some(kind) = revision_kind(n).filter(|_| is_start) {
+            revisions.push(RevisionRef::from_element(&e, kind));
         } else if tag_is(n, "r") && is_start {
             in_r = true;
             run = RawRun::default();
             run.rel_id = current_hyperlink.clone();
+            // The innermost change decides: text inserted and then deleted is deleted
+            match revisions.last() {
+                Some(r) if r.removes() => {
+                    run.deleted = true;
+                    run.revision = Some(r.clone());
+                }
+                Some(r) => run.revision = Some(r.clone()),
+                None => {}
+            }
         }
         buf.clear();
     }
@@ -2925,7 +3041,10 @@ pub fn parse_paragraph_with(
         &direct_ppr,
         &mark_rpr,
         raw_runs,
+        raw_deleted,
     );
+    info.mark_revision = mark_revision;
+    info.format_revision = format_revision;
     info.ends_section = ends_section;
     images.extend(vml_images);
     info.images = images;
@@ -2962,6 +3081,11 @@ struct RawRun {
     style: Option<String>,
     /// `r:id` of the enclosing `w:hyperlink`, if any; resolved to a URL in `elements_shared`
     rel_id: Option<String>,
+    /// Tracked change the run is part of (an insertion, or the deletion when `deleted`)
+    revision: Option<RevisionRef>,
+    format_revision: Option<RevisionRef>,
+    /// Inside a tracked deletion or move source: drawn struck through, not part of the text
+    deleted: bool,
 }
 
 fn to_run_info(text: String, p: &RunProps) -> RunInfo {
@@ -2980,6 +3104,8 @@ fn to_run_info(text: String, p: &RunProps) -> RunInfo {
             .filter(|v| v == "superscript" || v == "subscript"),
         highlight: p.highlight.clone().filter(|h| !h.is_empty()),
         href: None,
+        revision: None,
+        format_revision: None,
     }
 }
 
@@ -2992,6 +3118,7 @@ fn resolve_paragraph(
     direct_ppr: &ParaProps,
     mark_rpr: &RunProps,
     raw_runs: Vec<RawRun>,
+    raw_deleted: Vec<(usize, RawRun)>,
 ) -> ParagraphInfo {
     let effective_style = styles
         .effective_paragraph_style(style_id.as_deref())
@@ -3021,18 +3148,30 @@ fn resolve_paragraph(
         .merged(&styles.doc_rpr)
         .merged(&style_rpr);
     let mark = base_rpr.merged(mark_rpr);
-    let runs: Vec<RunInfo> = raw_runs
+    let resolve_run = |r: RawRun| {
+        let eff = base_rpr
+            .merged(&styles.character_props(r.style.as_deref()))
+            .merged(&r.props);
+        let mut info = to_run_info(r.text, &eff);
+        // Holds the raw `r:id` until `elements_shared` resolves it against the relationships
+        info.href = r.rel_id;
+        info.revision = r.revision;
+        info.format_revision = r.format_revision;
+        info
+    };
+    let deleted: Vec<DeletedText> = raw_deleted
         .into_iter()
-        .map(|r| {
-            let eff = base_rpr
-                .merged(&styles.character_props(r.style.as_deref()))
-                .merged(&r.props);
-            let mut info = to_run_info(r.text, &eff);
-            // Holds the raw `r:id` until `elements_shared` resolves it against the relationships
-            info.href = r.rel_id;
-            info
+        .map(|(offset, r)| {
+            let mut run = resolve_run(r);
+            let revision = run.revision.take().unwrap_or_default();
+            DeletedText {
+                offset,
+                run,
+                revision,
+            }
         })
         .collect();
+    let runs: Vec<RunInfo> = raw_runs.into_iter().map(resolve_run).collect();
 
     let list_label = match (num_id.as_deref(), counters) {
         (Some(id), Some(counters)) => counters
@@ -3086,6 +3225,9 @@ fn resolve_paragraph(
     };
 
     ParagraphInfo {
+        deleted,
+        mark_revision: None,
+        format_revision: None,
         index,
         text: full_text,
         style: style_key,
@@ -3228,6 +3370,7 @@ pub fn parse_table_with(
     let mut current_row_height: Option<f64> = None;
     let mut current_row_height_rule: Option<String> = None;
     let mut current_row_cant_split = false;
+    let mut current_row_revision: Option<RevisionRef> = None;
 
     let mut in_tbl_pr = false;
     let mut in_tbl_borders = false;
@@ -3274,6 +3417,7 @@ pub fn parse_table_with(
                     current_row_height_rule = None;
                     current_row_cant_split = false;
                     current_row_grid_before = 0;
+                    current_row_revision = None;
                 } else if in_tr && tag_is(name.as_ref(), "trPr") {
                     in_tr_pr = true;
                 } else if in_tr && tag_is(name.as_ref(), "tc") {
@@ -3323,6 +3467,7 @@ pub fn parse_table_with(
                         &ParaProps::default(),
                         &RunProps::default(),
                         Vec::new(),
+                        Vec::new(),
                     ));
                     *p_index += 1;
                 }
@@ -3355,6 +3500,8 @@ pub fn parse_table_with(
                     current_row_height_rule = get_attr_value(e, "hRule");
                 } else if in_tr_pr && tag_is(name.as_ref(), "cantSplit") {
                     current_row_cant_split = is_bool_element_true(e);
+                } else if let Some(kind) = revision_kind(name.as_ref()).filter(|_| in_tr_pr) {
+                    current_row_revision = Some(RevisionRef::from_element(e, kind));
                 } else if in_tc_pr && tag_is(name.as_ref(), "shd") {
                     if let Some(fill) = get_attr_value(e, "fill") {
                         let f_low = fill.to_lowercase();
@@ -3501,6 +3648,7 @@ pub fn parse_table_with(
                         height_rule: current_row_height_rule.clone(),
                         cant_split: current_row_cant_split,
                         grid_before: current_row_grid_before,
+                        revision: current_row_revision.take(),
                     });
                 } else if tag_is(name.as_ref(), "tbl") {
                     break;

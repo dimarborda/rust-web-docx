@@ -8,9 +8,9 @@ Métodos, opciones y eventos de `DocxEditor`. Los tipos completos están en `src
 
 ## Web component
 
-Atributos de `<docx-editor>`: `src` (URL del .docx), `sample` (abre el contrato de ejemplo), `blank` (documento nuevo vacío, con `page-size="a4|letter|legal"` y `autofocus` opcionales), `locale` (`es` o `en`), `zoom`, `gridlines="false"`, `page-labels="false"`, `readonly` (solo lectura; sin el atributo es editable) y `wasm-url`.
+Atributos de `<docx-editor>`: `src` (URL del .docx), `sample` (abre el contrato de ejemplo), `blank` (documento nuevo vacío, con `page-size="a4|letter|legal"` y `autofocus` opcionales), `locale` (`es` o `en`), `zoom`, `gridlines="false"`, `page-labels="false"`, `readonly` (solo lectura; sin el atributo es editable), `show-revisions="false"` (muestra el texto como si se hubieran aceptado los cambios) y `wasm-url`.
 
-`<docx-toolbar>` es opcional. Acepta `for="id-del-editor"` e `items` con los controles separados por espacios y `|` como separador; por defecto muestra todos: `undo redo | style font fontSize | bold italic underline strike superscript subscript color highlight clearFormat | left center right both lineSpacing | bulletList numberedList outdent indent | imageWrap | zoom`. `style` es la lista de estilos de párrafo, `font` y `fontSize` aceptan cualquier nombre o tamaño escrito, `highlight` aplica el último color de resaltado (la flecha abre los colores de Word) y `imageWrap` es un selector del ajuste de texto que se activa al seleccionar una imagen; con una imagen seleccionada, los botones de alineación alinean la imagen.
+`<docx-toolbar>` es opcional. Acepta `for="id-del-editor"` e `items` con los controles separados por espacios y `|` como separador; por defecto muestra todos: `undo redo | style font fontSize | bold italic underline strike superscript subscript color highlight clearFormat | left center right both lineSpacing | bulletList numberedList outdent indent | imageWrap | prevChange nextChange acceptChange rejectChange acceptAllChanges | zoom`. `style` es la lista de estilos de párrafo, `font` y `fontSize` aceptan cualquier nombre o tamaño escrito, `highlight` aplica el último color de resaltado (la flecha abre los colores de Word) y `imageWrap` es un selector del ajuste de texto que se activa al seleccionar una imagen; con una imagen seleccionada, los botones de alineación alinean la imagen. Los botones de revisión (cambio anterior y siguiente, aceptar, rechazar y aceptar todo) solo se activan si el documento tiene control de cambios; aceptar o rechazar resuelve el cambio del cursor y pasa al siguiente, como en Word.
 
 ## DocxEditor
 
@@ -82,6 +82,11 @@ editor.addEventListener('selectionchange', e => console.log(e.detail.format));
 | `select(anchor, focus)` | Coloca el cursor o una selección (`{ paragraph, offset }`) |
 | `setZoom(z)` / `focus()` / `destroy()` | Vista y ciclo de vida. Sin cursor previo, `focus()` lo pone al inicio del documento |
 | `setReadOnly(true \| false)` / `readOnly` | Modo de solo lectura (ver [Solo lectura](guides.md#solo-lectura)). Por defecto el editor es editable |
+| `revisions()` / `revisionAt(position)` | Control de cambios del documento, sus tablas, cuadros de texto, encabezados y pies: `[{ id, kind, author, date, paragraph, offset, length, text }]` (ver [Control de cambios](guides.md#control-de-cambios)) |
+| `acceptRevision(id)` / `rejectRevision(id)` | Acepta o rechaza un cambio, como un paso de deshacer. Devuelve `{ caret }` |
+| `acceptAllRevisions({ author })` / `rejectAllRevisions({ author })` | Todos los cambios, o solo los de un autor, en un paso de deshacer. Devuelve `{ count }` |
+| `nextRevision()` / `previousRevision()` | Selecciona el cambio siguiente o anterior al cursor y lo devuelve (`null` si no queda ninguno) |
+| `setShowRevisions(true \| false)` / `showRevisions` | Dibuja los cambios o muestra el texto como si estuvieran aceptados, sin modificar el documento (opción `showRevisions`, por defecto `true`) |
 
 El editor crea su propio elemento (`editor.root`, clase `docx-editor`) dentro del contenedor y `destroy()` lo elimina sin tocar el contenedor (`editor.container`).
 
@@ -94,5 +99,6 @@ El editor crea su propio elemento (`editor.root`, clase `docx-editor`) dentro de
 | `readonlychange` | `{ readOnly }`: `setReadOnly()` cambió el modo |
 | `message` | `{ message, error }`: avisos para mostrar al usuario |
 | `activity` | `{ activities }`: aparecieron, se movieron o terminaron marcas de actividad (ver `activities()`) |
+| `revisionschange` | `{ revisions }`: los cambios con control de cambios ya no son los mismos (al abrir, editar, deshacer, aceptar o rechazar) |
 
 Incluye tipos de TypeScript.

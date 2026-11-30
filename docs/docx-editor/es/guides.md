@@ -231,6 +231,26 @@ editor.setReadOnly(false);  // vuelve a ser editable
 
 En solo lectura el usuario puede desplazarse, hacer zoom, seleccionar y copiar texto, pero se ignoran la escritura, el borrado, pegar, cortar, los atajos de formato, deshacer y rehacer, y la selección y edición de imágenes. La barra de herramientas desactiva sus botones de edición (el zoom sigue activo). Las llamadas desde código (`replaceVariables`, `insertText`, `updateImage`…) siguen funcionando, para que tu aplicación pueda rellenar un documento que sus usuarios solo ven.
 
+## Control de cambios
+
+El editor dibuja el control de cambios de Word como la vista «Todas las marcas»: el texto insertado subrayado y el eliminado tachado, con un color por autor (por orden de aparición), y una barra en el margen de cada línea con cambios. El texto eliminado se ve, pero no forma parte del texto del párrafo: no cuenta en las posiciones `{ paragraph, offset }`, ni en `replaceVariables`, buscar y reemplazar o los marcadores, así que esas API se comportan igual con o sin cambios.
+
+```js
+const cambios = editor.revisions();
+for (const r of cambios) {
+  console.log(r.kind, r.author, r.date, r.text); // insert · Ana · 2026-11-30T10:00:00Z · sesenta
+}
+editor.acceptRevision(cambios[0].id);             // o rejectRevision(id)
+editor.acceptAllRevisions({ author: 'Ana' });     // todo lo de un autor, en un paso de deshacer
+editor.nextRevision();                            // selecciona el siguiente cambio
+editor.setShowRevisions(false);                   // ver el texto como si todo estuviera aceptado
+editor.addEventListener('revisionschange', e => actualizarPanel(e.detail.revisions));
+```
+
+Tipos de cambio (`kind`): `insert` y `delete`; `moveFrom` y `moveTo` (texto movido); `format` (formato de texto) y `paragraphFormat`; `paragraphInsert` y `paragraphDelete` (la marca de párrafo: aceptar una eliminación une el párrafo con el siguiente); `rowInsert` y `rowDelete` (filas de tabla).
+
+Aceptar o rechazar solo reescribe el XML afectado, igual que el resto de ediciones. Todavía no se crean cambios al escribir (modo seguimiento), no se dibujan los globos al margen ni el formato anterior de un cambio de formato, y las celdas insertadas o eliminadas se conservan sin dibujarse.
+
 ## Imágenes
 
 Con el ratón: un clic selecciona la imagen y muestra ocho asas. Las esquinas cambian el tamaño manteniendo la proporción (`Shift` la libera) y los lados cambian una sola medida. Una imagen flotante se mueve arrastrándola o con las flechas (`Shift` + flecha = 10 px). `Supr` la elimina y `Esc` vuelve al texto. Una imagen detrás del texto solo se selecciona donde no hay texto encima, así que hacer clic sobre el texto de un membrete sigue colocando el cursor.

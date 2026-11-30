@@ -3,21 +3,23 @@
 //   <docx-editor id="doc" src="/plantilla.docx" locale="es"></docx-editor>
 //   <docx-editor blank page-size="letter"></docx-editor>   (new empty document)
 //   <docx-editor src="/contrato.docx" readonly></docx-editor>   (view only; editable by default)
+//   <docx-editor src="/revisado.docx" show-revisions="false"></docx-editor>   (changes shown as accepted)
 //   <docx-toolbar for="doc"></docx-toolbar>
 //
 // `element.editor` is the DocxEditor (null until the `ready` event). Editor events (load,
-// change, selectionchange, imageselect, readonlychange, message) are re-dispatched on the element.
+// change, selectionchange, imageselect, readonlychange, message, revisionschange) are
+// re-dispatched on the element.
 import { DocxEditor } from './docx_editor.js';
 import { createDocxToolbar } from './toolbar.js';
 
-const FORWARDED = ['load', 'change', 'selectionchange', 'imageselect', 'readonlychange', 'message'];
+const FORWARDED = ['load', 'change', 'selectionchange', 'imageselect', 'readonlychange', 'message', 'revisionschange'];
 
 // Outside the browser (SSR) there is no HTMLElement: the classes still load, and the elements
 // are only registered where customElements exists (see index.js)
 const ElementBase = typeof HTMLElement === 'undefined' ? class {} : HTMLElement;
 
 export class DocxEditorElement extends ElementBase {
-  static observedAttributes = ['src', 'zoom', 'readonly'];
+  static observedAttributes = ['src', 'zoom', 'readonly', 'show-revisions'];
 
   editor = null;
   #creating = null;
@@ -41,6 +43,7 @@ export class DocxEditorElement extends ElementBase {
     if (name === 'src' && value) this.#openUrl(value);
     if (name === 'zoom' && value) this.editor.setZoom(Number(value));
     if (name === 'readonly') this.editor.setReadOnly(value !== null && value !== 'false');
+    if (name === 'show-revisions') this.editor.setShowRevisions(value !== 'false');
   }
 
   async #create() {
@@ -50,6 +53,7 @@ export class DocxEditorElement extends ElementBase {
       gridlines: this.getAttribute('gridlines') !== 'false',
       readOnly: this.hasAttribute('readonly') && this.getAttribute('readonly') !== 'false',
       pageLabels: this.getAttribute('page-labels') !== 'false',
+      showRevisions: this.getAttribute('show-revisions') !== 'false',
       wasmUrl: this.getAttribute('wasm-url') || undefined,
     });
     FORWARDED.forEach(type => editor.addEventListener(type, e => {

@@ -93,6 +93,9 @@ const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingm
  * @property {boolean|{fields?: boolean}} [highlightPending=false] highlight the pending `[ … ]`
  *                                        markers ({ fields: true }: the `{{fields}}` too; see
  *                                        `setHighlightPending()`)
+ * @property {boolean} [showRevisions=true] draw tracked changes (inserted text underlined, deleted
+ *                                        text struck through, a bar in the margin); false shows
+ *                                        the text as if every change were accepted
  *
  * Events (dispatched on the editor; `<docx-editor>` re-dispatches them on the element):
  * - `load`             a document was opened
@@ -102,6 +105,8 @@ const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingm
  * - `readonlychange`   detail: { readOnly } after `setReadOnly()` changed the mode
  * - `message`          detail: { message, error } hints and errors meant for the user
  * - `activity`         detail: { activities } the activity marks changed (see `activities()`)
+ * - `revisionschange`  detail: { revisions } the tracked changes are not the same as before
+ *                      (opening, editing, undoing, accepting or rejecting; see `revisions()`)
  */
 export class DocxEditor extends EventTarget {
   /** Loads the engine if needed and mounts an editor in `container` */
@@ -118,6 +123,10 @@ export class DocxEditor extends EventTarget {
   #paragraphCache = { source: null, list: [], byIndex: new Map() };
   /** Header and footer paragraphs (numbered from HEADER_FOOTER_BASE), edited in header mode */
   #partParagraphs = [];
+  /** Tracked changes last reported by `revisionschange` (ids and places) */
+  #revisionKey = null;
+  /** Change last selected by `nextRevision()`/`previousRevision()` */
+  #currentRevision = null;
   #requestedFaces = new Set();
   #watermark = null;
   #zoom;
@@ -142,7 +151,7 @@ export class DocxEditor extends EventTarget {
   constructor(container, options = {}) {
     super();
     if (!engineReady()) throw new Error('docx-editor: await initEngine() or use DocxEditor.create()');
-    this.options = { zoom: 1, gridlines: true, pageLabels: true, locale: 'es', readOnly: false, flash: 1800, showSections: false, highlightPending: false, ...options };
+    this.options = { zoom: 1, gridlines: true, pageLabels: true, locale: 'es', readOnly: false, flash: 1800, showSections: false, highlightPending: false, showRevisions: true, ...options };
     this.#readOnly = !!this.options.readOnly;
     const base = LABELS[this.options.locale] || LABELS.en;
     this.labels = { ...base, ...options.labels, sectionIssues: { ...base.sectionIssues, ...options.labels?.sectionIssues } };
@@ -1013,6 +1022,117 @@ export class DocxEditor extends EventTarget {
     return { first: result.first, count: result.count };
   }
 
+  // ---------- Tracked changes ----------
+
+  /**
+   * Tracked changes of the document, its tables, text boxes, headers and footers, in
+   * document order. `kind` is `insert`, `delete`, `moveFrom`, `moveTo`, `format`,
+   * `paragraphFormat`, `paragraphInsert`, `paragraphDelete`, `rowInsert` or `rowDelete`.
+   * Inserted text covers `offset`…`offset + length` of its paragraph; deleted text is not
+   * part of the paragraph's text: it sits at `offset` with `length` 0 and is in `text`.
+   * @returns {{id: string, kind: string, author: string, date?: string, paragraph: number,
+   *            offset: number, length: number, text: string}[]}
+   */
+  revisions() {
+    this.#require();
+    return JSON.parse(engineCall(() => this.#session.revisions_json()));
+  }
+
+  /** The tracked change at `position` (by default the caret), or null */
+  revisionAt(position = this.selection?.focus) {
+    if (!position) return null;
+    return this.revisions().find(r => r.paragraph === position.paragraph
+      && position.offset >= r.offset && position.offset <= r.offset + r.length) ?? null;
+  }
+
+  /**
+   * Accepts the change `id` (from `revisions()`): inserted text stays, deleted text goes,
+   * new formatting stays. One undo step; the caret goes where the change was.
+   * Throws when the change does not exist.
+   */
+  acceptRevision(id) {
+    return this.#resolveRevision('acceptRevision', id, true);
+  }
+
+  /** Rejects the change `id`: the text and formatting go back to what they were before it */
+  rejectRevision(id) {
+    return this.#resolveRevision('rejectRevision', id, false);
+  }
+
+  /**
+   * Accepts every tracked change, or only those of `author`, as one undo step.
+   * @returns {{count: number}} how many were accepted
+   */
+  acceptAllRevisions({ author } = {}) {
+    return this.#resolveAll('acceptAllRevisions', true, author);
+  }
+
+  /** Rejects every tracked change, or only those of `author`, as one undo step */
+  rejectAllRevisions({ author } = {}) {
+    return this.#resolveAll('rejectAllRevisions', false, author);
+  }
+
+  /** Selects the next tracked change after the caret and returns it (null when none is left) */
+  nextRevision() {
+    const list = this.revisions();
+    const current = list.findIndex(r => r.id === this.#currentRevision && this.#atRevision(r));
+    const pos = this.selection?.focus ?? { paragraph: -1, offset: -1 };
+    const next = current >= 0
+      ? list[current + 1]
+      : list.find(r => r.paragraph > pos.paragraph || (r.paragraph === pos.paragraph && r.offset >= pos.offset));
+    return next ? this.#selectRevision(next) : null;
+  }
+
+  /** Selects the tracked change before the caret and returns it (null when none is left) */
+  previousRevision() {
+    const list = this.revisions();
+    const current = list.findIndex(r => r.id === this.#currentRevision && this.#atRevision(r));
+    const pos = this.selection?.anchor ?? { paragraph: Infinity, offset: Infinity };
+    const previous = current >= 0
+      ? list[current - 1]
+      : list.findLast(r => r.paragraph < pos.paragraph || (r.paragraph === pos.paragraph && r.offset < pos.offset));
+    return previous ? this.#selectRevision(previous) : null;
+  }
+
+  /** Whether tracked changes are drawn (see the `showRevisions` option) */
+  get showRevisions() {
+    return this.options.showRevisions !== false;
+  }
+
+  /**
+   * Draws the tracked changes (`true`) or shows the text as if every change were accepted
+   * (`false`), without changing the document
+   */
+  setShowRevisions(show = true) {
+    this.options.showRevisions = !!show;
+    if (!this.#session) return;
+    this.#session.set_show_revisions(!!show);
+    this.#render({ full: true });
+  }
+
+  #atRevision(r) {
+    const sel = this.selection;
+    return !!sel && sel.anchor.paragraph === r.paragraph && sel.anchor.offset === r.offset
+      && sel.focus.paragraph === r.paragraph && sel.focus.offset === r.offset + r.length;
+  }
+
+  #resolveRevision(method, id, accept) {
+    this.#require();
+    if (typeof id !== 'string' || !id) throw new TypeError(`${method}: id must be a change id from revisions()`);
+    const result = JSON.parse(engineCall(() => this.#session.resolve_revision(id, accept, this.#selectionJSON())));
+    this.#changed();
+    this.#canvasEditor.select(result.caret);
+    return { caret: result.caret };
+  }
+
+  #resolveAll(method, accept, author) {
+    this.#require();
+    if (author != null && typeof author !== 'string') throw new TypeError(`${method}: author must be a string`);
+    const result = JSON.parse(engineCall(() => this.#session.resolve_all_revisions(accept, author ?? undefined, this.#selectionJSON())));
+    this.#changed();
+    return { count: result.count };
+  }
+
   // ---------- Logical sections ----------
 
   /**
@@ -1469,9 +1589,12 @@ export class DocxEditor extends EventTarget {
     this.close();
     this.#session = session;
     this.#fileName = fileName;
+    session.set_show_revisions(this.options.showRevisions !== false);
     this.#refreshElements();
     this.#render({ full: true });
     this.#emit('load', { fileName });
+    this.#revisionKey = null;
+    this.#revisionsChanged();
   }
 
   #refreshElements() {
@@ -1483,6 +1606,27 @@ export class DocxEditor extends EventTarget {
   #changed() {
     this.#render();
     this.#emit('change', {});
+    this.#revisionsChanged();
+  }
+
+  /** Emits `revisionschange` when the tracked changes are not the ones last reported */
+  #revisionsChanged() {
+    if (!this.#session) return;
+    const revisions = JSON.parse(this.#session.revisions_json());
+    const key = revisions.map(r => `${r.id}/${r.kind}/${r.offset}/${r.length}`).join('|');
+    if (key === this.#revisionKey) return;
+    this.#revisionKey = key;
+    this.#emit('revisionschange', { revisions });
+  }
+
+  /** Selects the text of change `r` (or places the caret where it is) */
+  #selectRevision(r) {
+    this.#currentRevision = r.id;
+    this.#canvasEditor.select(
+      { paragraph: r.paragraph, offset: r.offset },
+      { paragraph: r.paragraph, offset: r.offset + r.length },
+    );
+    return r;
   }
 
   /** Highlights for a moment what a call from code just changed (option `flash`) */

@@ -231,6 +231,26 @@ editor.setReadOnly(false);  // editable again
 
 In read-only mode the user can scroll, zoom, select and copy text, but typing, deleting, pasting, cutting, formatting shortcuts, undo and redo, and image selection and editing are ignored. The toolbar disables its editing buttons (zoom stays active). Calls from code (`replaceVariables`, `insertText`, `updateImage`…) keep working, so your application can fill in a document that its users only view.
 
+## Tracked changes
+
+The editor draws Word's tracked changes like the "All Markup" view: inserted text underlined and deleted text struck through, one color per author (in order of appearance), and a bar in the margin of every line with changes. Deleted text is visible but is not part of the paragraph's text: it does not count in `{ paragraph, offset }` positions, nor in `replaceVariables`, find and replace or markers, so those APIs behave the same with or without changes.
+
+```js
+const changes = editor.revisions();
+for (const r of changes) {
+  console.log(r.kind, r.author, r.date, r.text); // insert · Ana · 2026-11-30T10:00:00Z · sesenta
+}
+editor.acceptRevision(changes[0].id);             // or rejectRevision(id)
+editor.acceptAllRevisions({ author: 'Ana' });     // all of one author's, in one undo step
+editor.nextRevision();                            // selects the next change
+editor.setShowRevisions(false);                   // see the text as if everything were accepted
+editor.addEventListener('revisionschange', e => updatePanel(e.detail.revisions));
+```
+
+Change kinds (`kind`): `insert` and `delete`; `moveFrom` and `moveTo` (moved text); `format` (text formatting) and `paragraphFormat`; `paragraphInsert` and `paragraphDelete` (the paragraph mark: accepting a deletion joins the paragraph with the next one); `rowInsert` and `rowDelete` (table rows).
+
+Accepting or rejecting only rewrites the affected XML, like every other edit. Typing does not create changes yet (track changes mode), balloons in the margin and the old formatting of a format change are not drawn, and inserted or deleted cells are kept without being drawn.
+
 ## Images
 
 With the mouse: one click selects the image and shows eight handles. Corners resize while keeping the aspect ratio (`Shift` releases it) and sides change a single dimension. A floating image is moved by dragging it or with the arrow keys (`Shift` + arrow = 10 px). `Del` deletes it and `Esc` returns to the text. An image behind the text can only be selected where there is no text on top of it, so clicking on the text of a letterhead still places the cursor.

@@ -1,7 +1,7 @@
 // Optional formatting toolbar for a DocxEditor: undo/redo, paragraph style, font and size,
 // bold/italic/underline/strikethrough, superscript/subscript, text color, highlight, clear
-// formatting, alignment, line spacing, lists, indent, text wrapping of the selected picture
-// and zoom. Projects with their own design can skip it and call the editor API.
+// formatting, alignment, line spacing, lists, indent, text wrapping of the selected picture,
+// review of tracked changes and zoom. Projects with their own design can skip it and call the editor API.
 
 const ICONS = {
   undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
@@ -25,6 +25,11 @@ const ICONS = {
   zoomOut: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M8 11h6"/>',
   zoomIn: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M8 11h6"/><path d="M11 8v6"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
+  prevChange: '<path d="m15 18-6-6 6-6"/><path d="M5 5v14"/>',
+  nextChange: '<path d="m9 18 6-6-6-6"/><path d="M19 5v14"/>',
+  acceptChange: '<path d="M20 6 9 17l-5-5"/>',
+  rejectChange: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  acceptAllChanges: '<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>',
 };
 
 const LABELS = {
@@ -39,6 +44,8 @@ const LABELS = {
     outdent: 'Disminuir sangría', indent: 'Aumentar sangría',
     zoomOut: 'Reducir zoom', zoomIn: 'Aumentar zoom',
     imageWrap: 'Ajuste de texto de la imagen',
+    prevChange: 'Cambio anterior', nextChange: 'Cambio siguiente',
+    acceptChange: 'Aceptar cambio', rejectChange: 'Rechazar cambio', acceptAllChanges: 'Aceptar todos los cambios',
     wraps: {
       inline: 'En línea con el texto', square: 'Cuadrado', tight: 'Estrecho', through: 'Transparente',
       topAndBottom: 'Arriba y abajo', behind: 'Detrás del texto', inFront: 'Delante del texto',
@@ -55,6 +62,8 @@ const LABELS = {
     outdent: 'Decrease indent', indent: 'Increase indent',
     zoomOut: 'Zoom out', zoomIn: 'Zoom in',
     imageWrap: 'Picture text wrapping',
+    prevChange: 'Previous change', nextChange: 'Next change',
+    acceptChange: 'Accept change', rejectChange: 'Reject change', acceptAllChanges: 'Accept all changes',
     wraps: {
       inline: 'In line with text', square: 'Square', tight: 'Tight', through: 'Through',
       topAndBottom: 'Top and bottom', behind: 'Behind text', inFront: 'In front of text',
@@ -66,8 +75,11 @@ export const DEFAULT_TOOLBAR_ITEMS = [
   'undo', 'redo', '|', 'style', 'font', 'fontSize', '|',
   'bold', 'italic', 'underline', 'strike', 'superscript', 'subscript', 'color', 'highlight', 'clearFormat', '|',
   'left', 'center', 'right', 'both', 'lineSpacing', '|', 'bulletList', 'numberedList', 'outdent', 'indent', '|',
-  'imageWrap', '|', 'zoom',
+  'imageWrap', '|', 'prevChange', 'nextChange', 'acceptChange', 'rejectChange', 'acceptAllChanges', '|', 'zoom',
 ];
+
+/** Buttons of the review group: usable only while the document has tracked changes */
+const REVIEW = ['prevChange', 'nextChange', 'acceptChange', 'rejectChange', 'acceptAllChanges'];
 
 const WRAPS = ['inline', 'square', 'tight', 'through', 'topAndBottom', 'behind', 'inFront'];
 
@@ -173,6 +185,18 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
     else editor.setAlignment(value);
   };
 
+  const review = accept => {
+    const change = editor.revisionAt();
+    if (!change) {
+      editor.nextRevision();
+      return;
+    }
+    if (accept) editor.acceptRevision(change.id);
+    else editor.rejectRevision(change.id);
+    editor.nextRevision();
+  };
+  let hasRevisions = false;
+
   const actions = {
     undo: () => editor.undo(),
     redo: () => editor.redo(),
@@ -191,6 +215,13 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
     numberedList: () => editor.toggleNumberedList(),
     outdent: () => editor.outdent(),
     indent: () => editor.indent(),
+    prevChange: () => editor.previousRevision(),
+    nextChange: () => editor.nextRevision(),
+    // As in Word: resolve the change at the caret and move on to the next one; with the
+    // caret outside any change, go to the next one first
+    acceptChange: () => review(true),
+    rejectChange: () => review(false),
+    acceptAllChanges: () => editor.acceptAllRevisions(),
   };
 
   // Styles can be added to the document (Heading 1 the first time it is used): read them again
@@ -357,7 +388,7 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
   const applyReadOnly = () => {
     const readOnly = editor.readOnly;
     Object.entries(buttons).forEach(([name, b]) => {
-      if (name !== 'zoomIn' && name !== 'zoomOut') b.disabled = readOnly;
+      if (name !== 'zoomIn' && name !== 'zoomOut') b.disabled = readOnly || (REVIEW.includes(name) && !hasRevisions);
     });
     fields.forEach(f => { f.disabled = readOnly; });
     if (colorInput) colorInput.disabled = readOnly;
@@ -373,6 +404,12 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
     if (image) wrapSelect.value = image.wrap;
   };
   const onLoad = () => refreshStyles();
+  const onRevisions = e => {
+    hasRevisions = e.detail.revisions.length > 0;
+    REVIEW.forEach(name => {
+      if (buttons[name]) buttons[name].disabled = editor.readOnly || !hasRevisions;
+    });
+  };
   const onOutside = e => {
     if (palette && !palette.hidden && !palette.parentElement.contains(e.target)) closePalette();
   };
@@ -380,7 +417,9 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
   editor.addEventListener('imageselect', onImage);
   editor.addEventListener('readonlychange', applyReadOnly);
   editor.addEventListener('load', onLoad);
+  editor.addEventListener('revisionschange', onRevisions);
   document.addEventListener('mousedown', onOutside);
+  hasRevisions = editor.hasDocument && editor.revisions().length > 0;
   applyReadOnly();
   refreshStyles();
   container.appendChild(bar);
@@ -391,6 +430,7 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
       editor.removeEventListener('imageselect', onImage);
       editor.removeEventListener('readonlychange', applyReadOnly);
       editor.removeEventListener('load', onLoad);
+      editor.removeEventListener('revisionschange', onRevisions);
       document.removeEventListener('mousedown', onOutside);
       bar.remove();
     },
