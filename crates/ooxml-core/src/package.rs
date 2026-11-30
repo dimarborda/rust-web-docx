@@ -181,6 +181,11 @@ impl Package {
         self.parts.insert(name, bytes);
     }
 
+    /// Writes a part outside the undo history: a setting of the document, not an edit
+    pub fn put_outside_history(&mut self, name: String, bytes: Vec<u8>) {
+        self.parts.insert(name, bytes);
+    }
+
     /// Deletes a part, remembering its content for undo when a step is open
     pub fn remove(&mut self, name: &str) -> Option<Vec<u8>> {
         if !self.parts.contains_key(name) {

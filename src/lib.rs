@@ -606,6 +606,40 @@ impl DocxSession {
     }
 
     /// Draws tracked changes (`true`, default) or shows the text as if all were accepted
+    /// Track changes mode. With an `author`, typing, deleting and the editing API record their
+    /// changes as revisions of that author; with `None`, edits change the text. `date` fixes
+    /// the date of every change (the current time otherwise). With `write_setting`, the
+    /// document remembers the mode (`w:trackRevisions` in settings.xml), so Word opens it the
+    /// same way; the setting is not an undo step.
+    #[wasm_bindgen]
+    pub fn set_track_changes(
+        &mut self,
+        author: Option<String>,
+        date: Option<String>,
+        write_setting: bool,
+    ) -> Result<(), JsValue> {
+        let author = author.filter(|a| !a.trim().is_empty());
+        self.modifier.set_track_changes(author.as_deref(), date);
+        if write_setting {
+            self.modifier
+                .set_document_tracks_changes(author.is_some())
+                .map_err(|e| JsValue::from_str(&e))?;
+        }
+        Ok(())
+    }
+
+    /// `{ enabled, author, document }`: the mode, its author and whether the document asks to
+    /// track changes (`w:trackRevisions`)
+    #[wasm_bindgen]
+    pub fn track_changes_json(&self) -> String {
+        serde_json::json!({
+            "enabled": self.modifier.tracking_author().is_some(),
+            "author": self.modifier.tracking_author(),
+            "document": self.modifier.document_tracks_changes(),
+        })
+        .to_string()
+    }
+
     #[wasm_bindgen]
     pub fn set_show_revisions(&mut self, show: bool) {
         self.show_revisions = show;

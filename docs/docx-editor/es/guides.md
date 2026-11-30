@@ -249,7 +249,36 @@ editor.addEventListener('revisionschange', e => actualizarPanel(e.detail.revisio
 
 Tipos de cambio (`kind`): `insert` y `delete`; `moveFrom` y `moveTo` (texto movido); `format` (formato de texto) y `paragraphFormat`; `paragraphInsert` y `paragraphDelete` (la marca de párrafo: aceptar una eliminación une el párrafo con el siguiente); `rowInsert` y `rowDelete` (filas de tabla).
 
-Aceptar o rechazar solo reescribe el XML afectado, igual que el resto de ediciones. Todavía no se crean cambios al escribir (modo seguimiento), no se dibujan los globos al margen ni el formato anterior de un cambio de formato, y las celdas insertadas o eliminadas se conservan sin dibujarse.
+Aceptar o rechazar solo reescribe el XML afectado, igual que el resto de ediciones. No se dibujan los globos al margen ni el formato anterior de un cambio de formato, y las celdas insertadas o eliminadas se conservan sin dibujarse.
+
+### Modo seguimiento
+
+Con el control de cambios activado, lo que se escribe o se borra queda como cambios de un autor, igual que en Word con «Control de cambios». También cuenta lo que cambia la API de edición: `insertText`, `replaceVariables` y las plantillas, buscar y reemplazar, `insertParagraphs`, `replaceParagraphs`, `deleteParagraphs` y `setTableCell`. Así, una persona puede revisar las propuestas de un agente de IA antes de aceptarlas.
+
+```js
+const editor = await DocxEditor.create(contenedor, { author: 'Asistente IA', trackChanges: true });
+// o en cualquier momento:
+editor.setTrackChanges(true, { author: 'Ana Pérez' });
+editor.replaceVariables({ cliente: 'ACME S.A.' });   // queda como eliminación + inserción
+editor.trackChanges;                                  // { enabled: true, author: 'Ana Pérez' }
+editor.addEventListener('trackchangeschange', e => marcarBoton(e.detail.enabled));
+```
+
+```html
+<docx-editor src="/contrato.docx" track-changes author="Ana Pérez"></docx-editor>
+```
+
+Funciona como Word:
+
+- El texto escrito va en una inserción con autor y fecha, y seguir escribiendo amplía la misma.
+- El texto borrado queda tachado; si era una inserción tuya, se borra sin dejar rastro.
+- Al reemplazar una selección, lo eliminado va primero y lo nuevo después.
+- Intro crea una marca de párrafo insertada. Retroceso al inicio de un párrafo marca como eliminada la marca anterior: los párrafos no se unen hasta que se acepta el cambio.
+- Aceptar o rechazar no crea cambios nuevos.
+
+Sin la opción `trackChanges`, el editor sigue al documento: se activa si Word lo guardó con el control de cambios activado (`w:trackRevisions`). `setTrackChanges()` guarda el ajuste en el documento para que Word lo abra igual; activarlo o desactivarlo no es un paso de deshacer.
+
+El formato, las imágenes, las tablas nuevas y mover párrafos no generan cambios: se aplican directamente.
 
 ## Imágenes
 

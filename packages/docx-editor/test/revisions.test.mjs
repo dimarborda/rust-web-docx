@@ -74,3 +74,52 @@ test('accept all, or only one author', () => {
     'Cláusula en negrita.',
   ]);
 });
+
+// ---------- Track changes mode (set_track_changes, track_changes_json) ----------
+
+const tracked = (author = 'Marta') => {
+  const s = DocxSession.new_blank(undefined);
+  s.set_track_changes(author, '2026-11-30T12:00:00Z', false);
+  return s;
+};
+const edit = (s, p1, o1, p2, o2, text) => JSON.parse(s.edit(p1, o1, p2, o2, text, undefined, false));
+
+test('typing and deleting with track changes on record changes of the author', () => {
+  const s = tracked();
+  assert.deepEqual(JSON.parse(s.track_changes_json()), { enabled: true, author: 'Marta', document: false });
+  edit(s, 0, 0, 0, 0, 'Plazo de treinta días');
+  // Typing on extends the same insertion
+  edit(s, 0, 21, 0, 21, '.');
+  assert.deepEqual(revisions(s).map(r => [r.kind, r.author, r.text]), [['insert', 'Marta', 'Plazo de treinta días.']]);
+
+  // Accepted, then edited again: the deletion stays in the document, not in the text
+  s.resolve_all_revisions(true, undefined, undefined);
+  const caret = edit(s, 0, 9, 0, 16, 'sesenta');
+  assert.deepEqual(caret, { paragraph: 0, offset: 16 });
+  assert.equal(texts(s)[0], 'Plazo de sesenta días.');
+  assert.deepEqual(revisions(s).map(r => [r.kind, r.text]), [['delete', 'treinta'], ['insert', 'sesenta']]);
+  assert.equal(texts(reopen(s))[0], 'Plazo de sesenta días.');
+
+  // One undo step per edit
+  s.undo();
+  assert.equal(texts(s)[0], 'Plazo de treinta días.');
+});
+
+test('the code API is tracked and turning it off edits the text again', () => {
+  const s = tracked();
+  s.set_track_changes(undefined, undefined, false);
+  edit(s, 0, 0, 0, 0, 'Firma {{nombre}}');
+  s.set_track_changes('Marta', undefined, false);
+  s.batch_replace(JSON.stringify([{ key: '{{nombre}}', value: 'Ana Pérez' }]));
+  assert.equal(texts(s)[0], 'Firma Ana Pérez');
+  const list = revisions(s);
+  assert.deepEqual(list.map(r => [r.kind, r.text]), [['delete', '{{nombre}}'], ['insert', 'Ana Pérez']]);
+  assert.match(list[0].date, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'the current time, as Word writes it');
+
+  s.resolve_all_revisions(false, 'Marta', undefined);
+  assert.equal(texts(s)[0], 'Firma {{nombre}}');
+  s.set_track_changes(undefined, undefined, false);
+  assert.equal(JSON.parse(s.track_changes_json()).enabled, false);
+  edit(s, 0, 0, 0, 5, 'Sello');
+  assert.equal(revisions(s).length, 0);
+});

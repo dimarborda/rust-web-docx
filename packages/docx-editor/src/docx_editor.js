@@ -18,6 +18,7 @@ const TEXT_BOX_BASE = 1 << 24;
 const LABELS = {
   es: {
     editor: 'Editor del documento',
+    author: 'Autor',
     page: (n, total) => `Página ${n} de ${total}`,
     nothingToUndo: 'No hay nada para deshacer.',
     nothingToRedo: 'No hay nada para rehacer.',
@@ -46,6 +47,7 @@ const LABELS = {
   },
   en: {
     editor: 'Document editor',
+    author: 'Author',
     page: (n, total) => `Page ${n} of ${total}`,
     nothingToUndo: 'Nothing to undo.',
     nothingToRedo: 'Nothing to redo.',
@@ -96,6 +98,12 @@ const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingm
  * @property {boolean} [showRevisions=true] draw tracked changes (inserted text underlined, deleted
  *                                        text struck through, a bar in the margin); false shows
  *                                        the text as if every change were accepted
+ * @property {boolean} [trackChanges]     track changes mode: what the user types or deletes, and
+ *                                        what the editing API changes, is recorded as changes
+ *                                        of `author` (see `setTrackChanges()`). By default it
+ *                                        follows the document (Word's "Track Changes" setting)
+ * @property {string} [author]            who the recorded changes belong to (default "Autor" /
+ *                                        "Author")
  *
  * Events (dispatched on the editor; `<docx-editor>` re-dispatches them on the element):
  * - `load`             a document was opened
@@ -107,6 +115,8 @@ const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingm
  * - `activity`         detail: { activities } the activity marks changed (see `activities()`)
  * - `revisionschange`  detail: { revisions } the tracked changes are not the same as before
  *                      (opening, editing, undoing, accepting or rejecting; see `revisions()`)
+ * - `trackchangeschange` detail: { enabled, author } track changes mode was turned on or off
+ *                      (`setTrackChanges()`, or a document that asks for it was opened)
  */
 export class DocxEditor extends EventTarget {
   /** Loads the engine if needed and mounts an editor in `container` */
@@ -127,6 +137,8 @@ export class DocxEditor extends EventTarget {
   #revisionKey = null;
   /** Change last selected by `nextRevision()`/`previousRevision()` */
   #currentRevision = null;
+  /** Track changes mode last reported by `trackchangeschange` */
+  #trackKey = 'off';
   #requestedFaces = new Set();
   #watermark = null;
   #zoom;
@@ -1110,6 +1122,53 @@ export class DocxEditor extends EventTarget {
     this.#render({ full: true });
   }
 
+  /**
+   * Track changes mode: `{ enabled, author }`. While it is on, typing, deleting, Enter and
+   * the editing API (`insertText`, `replaceVariables`, `insertParagraphs`, `deleteParagraphs`,
+   * `setTableCell`…) record their changes as tracked changes of `author` instead of changing
+   * the text silently. Formatting, pictures, tables and moves are not tracked.
+   */
+  get trackChanges() {
+    if (!this.#session) return { enabled: false, author: this.#author() };
+    const state = JSON.parse(this.#session.track_changes_json());
+    return { enabled: state.enabled, author: state.author ?? this.#author() };
+  }
+
+  /**
+   * Turns track changes on or off. `author` (otherwise the `author` option) names who the
+   * changes belong to. The document remembers the mode, so Word opens it the same way; the
+   * switch itself is not an undo step.
+   * @param {boolean} [enabled=true]
+   * @param {{author?: string}} [options]
+   */
+  setTrackChanges(enabled = true, { author } = {}) {
+    if (author !== undefined) {
+      if (typeof author !== 'string' || !author.trim()) {
+        throw new TypeError('docx-editor: setTrackChanges() needs a non-empty author');
+      }
+      this.options.author = author;
+    }
+    this.options.trackChanges = !!enabled;
+    if (!this.#session) return;
+    this.#applyTrackChanges(true);
+  }
+
+  #author() {
+    return this.options.author?.trim() || this.labels.author;
+  }
+
+  /** Puts the session in the mode the options ask for (or the document, when they don't) */
+  #applyTrackChanges(writeSetting) {
+    const { document } = JSON.parse(this.#session.track_changes_json());
+    const enabled = this.options.trackChanges ?? document;
+    engineCall(() => this.#session.set_track_changes(enabled ? this.#author() : undefined, undefined, writeSetting));
+    const state = this.trackChanges;
+    const key = state.enabled ? `on/${state.author}` : 'off';
+    if (key === this.#trackKey) return;
+    this.#trackKey = key;
+    this.#emit('trackchangeschange', state);
+  }
+
   #atRevision(r) {
     const sel = this.selection;
     return !!sel && sel.anchor.paragraph === r.paragraph && sel.anchor.offset === r.offset
@@ -1590,6 +1649,7 @@ export class DocxEditor extends EventTarget {
     this.#session = session;
     this.#fileName = fileName;
     session.set_show_revisions(this.options.showRevisions !== false);
+    this.#applyTrackChanges(false);
     this.#refreshElements();
     this.#render({ full: true });
     this.#emit('load', { fileName });

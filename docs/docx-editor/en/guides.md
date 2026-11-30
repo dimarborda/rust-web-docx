@@ -249,7 +249,36 @@ editor.addEventListener('revisionschange', e => updatePanel(e.detail.revisions))
 
 Change kinds (`kind`): `insert` and `delete`; `moveFrom` and `moveTo` (moved text); `format` (text formatting) and `paragraphFormat`; `paragraphInsert` and `paragraphDelete` (the paragraph mark: accepting a deletion joins the paragraph with the next one); `rowInsert` and `rowDelete` (table rows).
 
-Accepting or rejecting only rewrites the affected XML, like every other edit. Typing does not create changes yet (track changes mode), balloons in the margin and the old formatting of a format change are not drawn, and inserted or deleted cells are kept without being drawn.
+Accepting or rejecting only rewrites the affected XML, like every other edit. Balloons in the margin and the old formatting of a format change are not drawn, and inserted or deleted cells are kept without being drawn.
+
+### Track changes mode
+
+With track changes on, what is typed or deleted becomes changes of one author, as in Word's "Track Changes". What the editing API changes counts too: `insertText`, `replaceVariables` and templates, find and replace, `insertParagraphs`, `replaceParagraphs`, `deleteParagraphs` and `setTableCell`. A person can then review what an AI agent proposes before accepting it.
+
+```js
+const editor = await DocxEditor.create(container, { author: 'AI assistant', trackChanges: true });
+// or at any time:
+editor.setTrackChanges(true, { author: 'Ana Pérez' });
+editor.replaceVariables({ client: 'ACME Inc.' });     // becomes a deletion + an insertion
+editor.trackChanges;                                  // { enabled: true, author: 'Ana Pérez' }
+editor.addEventListener('trackchangeschange', e => markButton(e.detail.enabled));
+```
+
+```html
+<docx-editor src="/contract.docx" track-changes author="Ana Pérez"></docx-editor>
+```
+
+It works like Word:
+
+- Typed text goes into an insertion with author and date, and typing on extends it.
+- Deleted text stays struck through; if it was your own insertion, it goes without a trace.
+- Replacing a selection puts the deleted text first and the new text after it.
+- Enter creates an inserted paragraph mark. Backspace at the start of a paragraph marks the previous mark deleted: the paragraphs do not join until the change is accepted.
+- Accepting or rejecting does not create new changes.
+
+Without the `trackChanges` option, the editor follows the document: the mode is on if Word saved it with track changes on (`w:trackRevisions`). `setTrackChanges()` stores the setting in the document so Word opens it the same way; turning it on or off is not an undo step.
+
+Formatting, pictures, new tables and moving paragraphs do not create changes: they are applied directly.
 
 ## Images
 

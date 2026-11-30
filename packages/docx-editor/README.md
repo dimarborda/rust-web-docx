@@ -51,6 +51,7 @@ const bytes = editor.save();                   // Uint8Array of the edited .docx
 - **Agent activity:** `markActivity()` shows where an agent is working.
 - **Content:** paragraphs, tables, images, text boxes, logical sections and existing tables, from code.
 - **Formatting:** styles, fonts, character formatting, alignment, spacing, indent and lists, written the way Word does.
+- **Tracked changes:** draws Word's revisions, accepts or rejects them, and records typing and API edits as changes of an author (track changes mode).
 - **Export:** lossless `.docx` and vector PDF with working links.
 - **View:** read-only mode, zoom, watermark and an optional toolbar.
 
