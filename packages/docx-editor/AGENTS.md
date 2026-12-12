@@ -186,10 +186,19 @@ editor.acceptAllRevisions({ author: 'Ana' });  // or rejectAllRevisions
 
 Deleted text is drawn struck through but is not part of paragraph text or offsets.
 
+To propose edits for a person to review, turn track changes on first: every edit you make
+through the API (`insertText`, `replaceVariables`, `insertParagraphs`, `replaceParagraphs`,
+`deleteParagraphs`, `setTableCell`, find and replace) is then recorded as a change of `author`.
+
+```js
+editor.setTrackChanges(true, { author: 'AI assistant' });
+editor.replaceVariables({ client: 'ACME Inc.' });   // a deletion + an insertion, not silent
+```
+
 ## Events
 
 `load`, `change`, `selectionchange` (`detail.format`), `imageselect`, `readonlychange`, `message`
-(user-facing notices), `activity`, `revisionschange`. Save on `change`.
+(user-facing notices), `activity`, `revisionschange`, `trackchangeschange`. Save on `change`.
 
 ## Do and don't
 
@@ -199,8 +208,8 @@ Deleted text is drawn struck through but is not part of paragraph text or offset
 - Don't build `.docx` XML yourself or unzip the file to edit it: use the API, which keeps the
   document lossless and undoable.
 - Don't assume Word section breaks, comments, multiple columns or grouped shapes are editable:
-  they are preserved but not drawn yet. Tracked changes are drawn and can be accepted or rejected
-  (`revisions()`), but edits do not create them yet. Tables and images cannot go inside headers,
+  they are preserved but not drawn yet. With track changes on, formatting, pictures and moving
+  paragraphs are applied directly, not as changes. Tables and images cannot go inside headers,
   footers or text boxes.
 - Don't send the document anywhere from library code; if your app sends content to a model, that
   is the app's decision.

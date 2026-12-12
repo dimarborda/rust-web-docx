@@ -478,6 +478,9 @@ impl DocxModifier {
             }
             cell_paragraph_ranges(&tokens, cell)?
         };
+        if self.tracking.is_some() {
+            return self.track_cell_text(&ranges, text);
+        }
         self.replace_cell_text(&mut xml, &ranges, text)?;
         self.put_file("word/document.xml".to_string(), xml.into_bytes());
         Ok(())

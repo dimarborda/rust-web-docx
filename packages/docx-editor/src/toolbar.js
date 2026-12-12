@@ -25,6 +25,7 @@ const ICONS = {
   zoomOut: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M8 11h6"/>',
   zoomIn: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/><path d="M8 11h6"/><path d="M11 8v6"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
+  trackChanges: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
   prevChange: '<path d="m15 18-6-6 6-6"/><path d="M5 5v14"/>',
   nextChange: '<path d="m9 18 6-6-6-6"/><path d="M19 5v14"/>',
   acceptChange: '<path d="M20 6 9 17l-5-5"/>',
@@ -44,7 +45,7 @@ const LABELS = {
     outdent: 'Disminuir sangría', indent: 'Aumentar sangría',
     zoomOut: 'Reducir zoom', zoomIn: 'Aumentar zoom',
     imageWrap: 'Ajuste de texto de la imagen',
-    prevChange: 'Cambio anterior', nextChange: 'Cambio siguiente',
+    trackChanges: 'Control de cambios', prevChange: 'Cambio anterior', nextChange: 'Cambio siguiente',
     acceptChange: 'Aceptar cambio', rejectChange: 'Rechazar cambio', acceptAllChanges: 'Aceptar todos los cambios',
     wraps: {
       inline: 'En línea con el texto', square: 'Cuadrado', tight: 'Estrecho', through: 'Transparente',
@@ -62,7 +63,7 @@ const LABELS = {
     outdent: 'Decrease indent', indent: 'Increase indent',
     zoomOut: 'Zoom out', zoomIn: 'Zoom in',
     imageWrap: 'Picture text wrapping',
-    prevChange: 'Previous change', nextChange: 'Next change',
+    trackChanges: 'Track changes', prevChange: 'Previous change', nextChange: 'Next change',
     acceptChange: 'Accept change', rejectChange: 'Reject change', acceptAllChanges: 'Accept all changes',
     wraps: {
       inline: 'In line with text', square: 'Square', tight: 'Tight', through: 'Through',
@@ -75,7 +76,7 @@ export const DEFAULT_TOOLBAR_ITEMS = [
   'undo', 'redo', '|', 'style', 'font', 'fontSize', '|',
   'bold', 'italic', 'underline', 'strike', 'superscript', 'subscript', 'color', 'highlight', 'clearFormat', '|',
   'left', 'center', 'right', 'both', 'lineSpacing', '|', 'bulletList', 'numberedList', 'outdent', 'indent', '|',
-  'imageWrap', '|', 'prevChange', 'nextChange', 'acceptChange', 'rejectChange', 'acceptAllChanges', '|', 'zoom',
+  'imageWrap', '|', 'trackChanges', 'prevChange', 'nextChange', 'acceptChange', 'rejectChange', 'acceptAllChanges', '|', 'zoom',
 ];
 
 /** Buttons of the review group: usable only while the document has tracked changes */
@@ -215,6 +216,7 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
     numberedList: () => editor.toggleNumberedList(),
     outdent: () => editor.outdent(),
     indent: () => editor.indent(),
+    trackChanges: () => editor.setTrackChanges(!editor.trackChanges.enabled),
     prevChange: () => editor.previousRevision(),
     nextChange: () => editor.nextRevision(),
     // As in Word: resolve the change at the caret and move on to the next one; with the
@@ -410,6 +412,11 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
       if (buttons[name]) buttons[name].disabled = editor.readOnly || !hasRevisions;
     });
   };
+  const showTracking = () => {
+    const on = editor.trackChanges.enabled;
+    buttons.trackChanges?.classList.toggle('active', on);
+    buttons.trackChanges?.setAttribute('aria-pressed', String(on));
+  };
   const onOutside = e => {
     if (palette && !palette.hidden && !palette.parentElement.contains(e.target)) closePalette();
   };
@@ -418,9 +425,11 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
   editor.addEventListener('readonlychange', applyReadOnly);
   editor.addEventListener('load', onLoad);
   editor.addEventListener('revisionschange', onRevisions);
+  editor.addEventListener('trackchangeschange', showTracking);
   document.addEventListener('mousedown', onOutside);
   hasRevisions = editor.hasDocument && editor.revisions().length > 0;
   applyReadOnly();
+  showTracking();
   refreshStyles();
   container.appendChild(bar);
 
@@ -431,6 +440,7 @@ export function createDocxToolbar(editor, container, { items = DEFAULT_TOOLBAR_I
       editor.removeEventListener('readonlychange', applyReadOnly);
       editor.removeEventListener('load', onLoad);
       editor.removeEventListener('revisionschange', onRevisions);
+      editor.removeEventListener('trackchangeschange', showTracking);
       document.removeEventListener('mousedown', onOutside);
       bar.remove();
     },

@@ -30,7 +30,7 @@ Abre un `.docx`, edítalo directamente sobre la página, rellena variables de pl
 - **Imágenes editables.** Se seleccionan con un clic, se redimensionan con las asas, las flotantes se arrastran y cambian de ajuste, y todo está disponible desde código (`resizeImage`, `moveImage`, `setImageWrap`, `updateImage`).
 - **Valores por defecto de Word.** Lo que el documento no especifica se dibuja como lo haría Word (Times New Roman 10 pt, sin bordes inventados), en lugar de "mejorarlo".
 - **Formato de un procesador de texto.** Estilos de párrafo (Normal, Título, Título 1–3 y los del documento), fuente y tamaño, tachado, superíndice y subíndice, resaltado con los colores de Word, borrar formato, interlineado, sangría y listas con viñetas o numeradas en varios niveles. Se escriben como lo haría Word, creando la numeración si el documento no la tenía.
-- **Control de cambios.** Dibuja las revisiones de Word (inserciones subrayadas y eliminaciones tachadas con un color por autor, y una barra al margen) y permite recorrerlas, aceptarlas o rechazarlas una a una, todas o por autor, sin perder nada del archivo.
+- **Control de cambios.** Dibuja las revisiones de Word (inserciones subrayadas y eliminaciones tachadas con un color por autor, y una barra al margen) y permite recorrerlas, aceptarlas o rechazarlas una a una, todas o por autor, sin perder nada del archivo. Con el modo seguimiento, lo que se escribe o borra, y lo que cambia la API (incluidas las plantillas), queda como cambios de un autor, como en Word.
 - **Buscar y reemplazar** con mayúsculas/minúsculas y expresiones regulares.
 - **Exportar a PDF** vectorial, con texto seleccionable y las fuentes incrustadas, tal como se ve en el editor.
 - **Privado por diseño.** Lectura del ZIP, análisis XML, maquetación, edición y reempaquetado ocurren en la memoria del navegador.
@@ -98,7 +98,7 @@ Todavía no se soportan, o solo en parte:
 - Formas agrupadas, lienzos de dibujo, ecuaciones y tablas dentro de cuadros de texto.
 - Secciones con distinto tamaño de página, orientación o márgenes (se usan los de la última sección), reinicio de la numeración de páginas y saltos de sección a página par o impar.
 - Comentarios y notas al pie (se conservan en el archivo, pero no se dibujan).
-- El control de cambios se dibuja y se acepta o rechaza, pero escribir todavía no crea cambios (modo seguimiento).
+- Con el control de cambios activado, el formato, las imágenes y mover párrafos no generan cambios.
 - Varias columnas por sección.
 
 Si un documento tuyo se ve distinto que en Word, abre un *issue* con una captura (sin datos personales).

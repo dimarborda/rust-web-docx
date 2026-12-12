@@ -445,6 +445,10 @@ impl DocxModifier {
     /// Accepts or rejects the change `id` (as `revisions` lists it). Returns where the caret
     /// goes: the paragraph and offset where the change was.
     pub fn resolve_revision(&mut self, id: &str, accept: bool) -> Result<(usize, usize), String> {
+        if self.tracking.is_some() {
+            // Accepting or rejecting is not itself a change to track
+            return self.without_tracking(|m| m.resolve_revision(id, accept));
+        }
         let unknown = || format!("No existe el cambio {}.", id);
         let (paragraph, w_id) = id
             .split_once(':')
@@ -487,6 +491,9 @@ impl DocxModifier {
         accept: bool,
         author: Option<&str>,
     ) -> Result<usize, String> {
+        if self.tracking.is_some() {
+            return self.without_tracking(|m| m.resolve_all_revisions(accept, author));
+        }
         // Paragraph marks first, from the last paragraph back: joining paragraphs renumbers
         // the ones after them
         let mut marks: Vec<RevisionInfo> = self

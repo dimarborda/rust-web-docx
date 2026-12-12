@@ -985,6 +985,54 @@ fn apply_change(
     align: Option<&str>,
     opaque: OpaquePolicy,
 ) -> Result<String, String> {
+    let out = apply_change_to_runs(p_xml, styles, change, formats, align, opaque)?;
+    if out == p_xml {
+        return Ok(out);
+    }
+    drop_empty_revisions(&out)
+}
+
+/// Removes tracked-change wrappers (`w:ins`, `w:del`, moves) left without content: an edit
+/// that took all their text, or the half of a split paragraph they no longer reach. Word never
+/// writes them, and two of them would share one `w:id`.
+fn drop_empty_revisions(p_xml: &str) -> Result<String, String> {
+    if !["ins ", "del ", "moveFrom ", "moveTo "]
+        .iter()
+        .any(|w| p_xml.contains(&format!(":{}", w)))
+    {
+        return Ok(p_xml.to_string());
+    }
+    let tokens = tokenize(p_xml)?;
+    let mut out = String::with_capacity(p_xml.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        // Only wrappers: a paragraph mark's `<w:ins/>` is an empty element and stays
+        if i > 0 && matches!(tok.ev, Event::Start(_)) && is_revision_wrapper(tok) {
+            let last = element_end(&tokens, i);
+            let empty = tokens[i + 1..last].iter().all(|t| match &t.ev {
+                Event::Text(text) => text.as_ref().trim().is_empty(),
+                _ => false,
+            });
+            if empty {
+                i = last + 1;
+                continue;
+            }
+        }
+        out.push_str(&p_xml[tok.span.clone()]);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn apply_change_to_runs(
+    p_xml: &str,
+    styles: &StyleSheet,
+    change: Change,
+    formats: Option<&[FormatTarget]>,
+    align: Option<&str>,
+    opaque: OpaquePolicy,
+) -> Result<String, String> {
     let tokens = tokenize(p_xml)?;
     let p_is_empty_tag = match tokens.first().map(|t| &t.ev) {
         Some(Event::Start(e)) if tag_is(e.name().as_ref(), "p") => false,
@@ -1603,6 +1651,498 @@ fn write_items<'x>(
         }
     }
     flush(out, &mut pending);
+}
+
+// ---------- Tracked changes ----------
+
+/// Author and date of the tracked changes the editor writes
+pub struct RevisionStamp<'a> {
+    pub author: &'a str,
+    pub date: &'a str,
+}
+
+impl RevisionStamp<'_> {
+    /// ` w:id=".." w:author=".." w:date=".."` with the document's prefix
+    fn attrs(&self, prefix: &str, id: u64) -> String {
+        format!(
+            " {}=\"{}\" {}=\"{}\" {}=\"{}\"",
+            qualified(prefix, "id"),
+            id,
+            qualified(prefix, "author"),
+            escape_attr(self.author),
+            qualified(prefix, "date"),
+            escape_attr(self.date)
+        )
+    }
+}
+
+fn attr_of(tok: &Token, local: &str) -> Option<String> {
+    match &tok.ev {
+        Event::Start(e) | Event::Empty(e) => ooxml_core::xml::get_attr_value(e, local),
+        _ => None,
+    }
+}
+
+fn is_revision_wrapper(tok: &Token) -> bool {
+    ["ins", "del", "moveFrom", "moveTo"]
+        .iter()
+        .any(|w| is_element(tok, w))
+}
+
+/// A run of a paragraph edited with tracked changes, with its place among revisions
+struct TrackedRun {
+    model: RunModel,
+    /// Inside a deletion or a move source: not part of the text
+    removed: bool,
+    /// Inside an insertion of the stamp's author: deleting it removes it for good and typing
+    /// next to it extends it, as Word does with your own changes
+    own: bool,
+    /// Its direct parent is another author's insertion (or move target): tokens (open, close)
+    parent: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    Keep,
+    /// Marked as deleted
+    Delete,
+    /// Removed for good (the stamp's own insertion)
+    Drop,
+}
+
+enum Piece {
+    Run { fate: Fate, items: Vec<PieceItem> },
+    Insert,
+}
+
+enum PieceItem {
+    Text(String),
+    Raw(usize, usize),
+}
+
+/// Replaces the characters `start..end` of the paragraph text with `text`, recording the change
+/// as Word's track changes do: the old text stays as a deletion (`w:del`/`w:delText`) and the
+/// new one goes into an insertion (`w:ins`). Text the stamp's author inserted earlier is edited
+/// in place instead. `next_id` hands out unused `w:id` values.
+pub fn track_edit_range(
+    p_xml: &str,
+    styles: &StyleSheet,
+    start: usize,
+    end: usize,
+    text: &str,
+    stamp: &RevisionStamp,
+    next_id: &mut dyn FnMut() -> u64,
+) -> Result<String, String> {
+    let tokens = tokenize(p_xml)?;
+    let p_is_empty_tag = match tokens.first().map(|t| &t.ev) {
+        Some(Event::Start(e)) if tag_is(e.name().as_ref(), "p") => false,
+        Some(Event::Empty(e)) if tag_is(e.name().as_ref(), "p") => true,
+        _ => return Err("El fragmento no es un párrafo.".to_string()),
+    };
+    let p_name = element_name(&tokens[0]).unwrap_or("w:p");
+    let prefix = prefix_of(p_name);
+    let content_end = if p_is_empty_tag { 1 } else { tokens.len() - 1 };
+
+    // 1. Runs, with the revisions around them
+    let mut runs: Vec<TrackedRun> = Vec::new();
+    let mut ppr: Option<(usize, usize)> = None;
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut i = 1;
+    while i < content_end {
+        while open.last().is_some_and(|&(_, close)| i > close) {
+            open.pop();
+        }
+        let Some(name) = element_name(&tokens[i]) else {
+            i += 1;
+            continue;
+        };
+        let last = element_end(&tokens, i);
+        if tag_is(name, "pPr") && ppr.is_none() && runs.is_empty() {
+            ppr = Some((i, last));
+            i = last + 1;
+            continue;
+        }
+        if tag_is(name, "r") {
+            let wrappers: Vec<usize> = open
+                .iter()
+                .map(|&(o, _)| o)
+                .filter(|&o| is_revision_wrapper(&tokens[o]))
+                .collect();
+            let removed = wrappers
+                .iter()
+                .any(|&o| is_element(&tokens[o], "del") || is_element(&tokens[o], "moveFrom"));
+            let own = wrappers.last().is_some_and(|&o| {
+                is_element(&tokens[o], "ins")
+                    && attr_of(&tokens[o], "author").as_deref() == Some(stamp.author)
+            });
+            let parent = open.last().copied().filter(|&(o, _)| {
+                !own && (is_element(&tokens[o], "ins") || is_element(&tokens[o], "moveTo"))
+            });
+            runs.push(TrackedRun {
+                model: parse_run(&tokens, i, last, removed)?,
+                removed,
+                own,
+                parent,
+            });
+            i = last + 1;
+            continue;
+        }
+        if matches!(tokens[i].ev, Event::Start(_)) {
+            open.push((i, last));
+        }
+        i += 1;
+    }
+
+    // 2. The parser must see the same text, or positions would not match what the user sees
+    let info = parse_paragraph_fragment(p_xml, styles);
+    let visible: String = runs
+        .iter()
+        .filter(|r| !r.removed)
+        .map(|r| r.model.text())
+        .collect();
+    let parsed: String = info.runs.iter().map(|r| r.text.as_str()).collect();
+    if visible != parsed {
+        return Err(unsupported());
+    }
+
+    let mut owners: Vec<usize> = Vec::new();
+    for (r, run) in runs.iter().enumerate() {
+        if !run.removed {
+            owners.extend(std::iter::repeat_n(r, run.model.text().chars().count()));
+        }
+    }
+    let len = owners.len();
+    let start = start.min(len);
+    let end = end.clamp(start, len);
+    if start == end && text.is_empty() {
+        return Ok(p_xml.to_string());
+    }
+    let own = |k: usize| runs[owners[k]].own;
+    if (start..end).all(own) && (text.is_empty() || (start > 0 && own(start - 1))) {
+        // Only the author's own insertion changes: edit it like untracked text
+        return edit_paragraph_range(p_xml, styles, start, end, text);
+    }
+
+    // 3. The new text: formatted like the first selected character (or the one before the
+    // caret), placed right after the deleted text, or before the first character at the start
+    let format_run = if start < end {
+        Some(owners[start])
+    } else if start > 0 {
+        Some(owners[start - 1])
+    } else {
+        owners.first().copied()
+    };
+    let base_rpr = match format_run {
+        Some(r) => runs[r].model.rpr.map(|(a, b)| {
+            let mut kids = children(&tokens, p_xml, a, b);
+            kids.retain(|(n, _)| {
+                !matches!(
+                    n.as_str(),
+                    "ins" | "del" | "moveFrom" | "moveTo" | "rPrChange"
+                )
+            });
+            kids
+        }),
+        None => ppr.and_then(|(ps, pe)| paragraph_mark_rpr(&tokens, p_xml, ps, pe)),
+    };
+    let mut new_run = String::new();
+    if !text.is_empty() {
+        let items: Vec<Item> = text
+            .chars()
+            .map(|ch| Item::Char {
+                ch,
+                atom: None,
+                format: None,
+            })
+            .collect();
+        emit_new_run(&mut new_run, &prefix, base_rpr, &items);
+    }
+    // (character, after it?)
+    let anchor = if text.is_empty() {
+        None
+    } else if end > 0 {
+        Some((end - 1, true))
+    } else if len > 0 {
+        Some((0, false))
+    } else {
+        None
+    };
+
+    // 4. Split each touched run into pieces that are kept, deleted or dropped
+    let mut pieces: Vec<Option<Vec<Piece>>> = Vec::with_capacity(runs.len());
+    let mut k = 0usize;
+    for run in &runs {
+        if run.removed {
+            pieces.push(None);
+            continue;
+        }
+        let mut list: Vec<Piece> = Vec::new();
+        let mut touched = false;
+        let push = |list: &mut Vec<Piece>, fate: Fate, item: PieceItem| {
+            if let Some(Piece::Run { fate: f, items }) = list.last_mut() {
+                if *f == fate {
+                    match (items.last_mut(), item) {
+                        (Some(PieceItem::Text(t)), PieceItem::Text(n)) => t.push_str(&n),
+                        (_, item) => items.push(item),
+                    }
+                    return;
+                }
+            }
+            list.push(Piece::Run {
+                fate,
+                items: vec![item],
+            });
+        };
+        let fate = |k: usize| {
+            if (start..end).contains(&k) {
+                if run.own {
+                    Fate::Drop
+                } else {
+                    Fate::Delete
+                }
+            } else {
+                Fate::Keep
+            }
+        };
+        for atom in &run.model.atoms {
+            let chars: Vec<PieceItem> = match &atom.kind {
+                AtomKind::Opaque => {
+                    push(&mut list, Fate::Keep, PieceItem::Raw(atom.first, atom.last));
+                    continue;
+                }
+                AtomKind::Text(t) => t.chars().map(|c| PieceItem::Text(c.to_string())).collect(),
+                AtomKind::Tab | AtomKind::Break(_) => vec![PieceItem::Raw(atom.first, atom.last)],
+            };
+            for item in chars {
+                if anchor == Some((k, false)) {
+                    list.push(Piece::Insert);
+                    touched = true;
+                }
+                let f = fate(k);
+                touched |= f != Fate::Keep;
+                push(&mut list, f, item);
+                if anchor == Some((k, true)) {
+                    list.push(Piece::Insert);
+                    touched = true;
+                }
+                k += 1;
+            }
+        }
+        pieces.push(touched.then_some(list));
+    }
+
+    // 5. Emit the paragraph
+    let raw = |a: usize, b: usize| &p_xml[tokens[a].span.start..tokens[b].span.end];
+    let del = qualified(&prefix, "del");
+    let ins = qualified(&prefix, "ins");
+    let mut out = String::with_capacity(p_xml.len() + 256);
+    if p_is_empty_tag {
+        out.push_str(raw(0, 0).trim_end_matches("/>").trim_end());
+        out.push('>');
+    } else {
+        out.push_str(raw(0, 0));
+    }
+    let mut del_open = false;
+    let close_del = |out: &mut String, del_open: &mut bool| {
+        if *del_open {
+            out.push_str(&format!("</{}>", del));
+            *del_open = false;
+        }
+    };
+    let insertion = |out: &mut String, next_id: &mut dyn FnMut() -> u64| {
+        out.push_str(&format!(
+            "<{}{}>{}</{}>",
+            ins,
+            stamp.attrs(&prefix, next_id()),
+            new_run,
+            ins
+        ));
+    };
+
+    let mut next_run = 0;
+    let mut i = 1;
+    while i < content_end {
+        if next_run < runs.len() && runs[next_run].model.start == i {
+            let run = &runs[next_run];
+            let model = &run.model;
+            match &pieces[next_run] {
+                None => {
+                    close_del(&mut out, &mut del_open);
+                    out.push_str(raw(model.start, model.end));
+                }
+                Some(list) => {
+                    let run_name = element_name(&tokens[model.start]).unwrap_or("w:r");
+                    let run_prefix = prefix_of(run_name);
+                    let rpr = model.rpr.map(|(a, b)| raw(a, b)).unwrap_or("");
+                    for piece in list {
+                        match piece {
+                            Piece::Insert => {
+                                close_del(&mut out, &mut del_open);
+                                if run.own {
+                                    out.push_str(&new_run);
+                                } else if let Some((o, c)) = run.parent {
+                                    // Another author's insertion is split around the new one
+                                    out.push_str(raw(c, c));
+                                    insertion(&mut out, next_id);
+                                    out.push_str(raw(o, o));
+                                } else {
+                                    insertion(&mut out, next_id);
+                                }
+                            }
+                            Piece::Run {
+                                fate: Fate::Drop, ..
+                            } => {}
+                            Piece::Run { fate, items } => {
+                                let text_tag = if *fate == Fate::Delete {
+                                    if !del_open {
+                                        out.push_str(&format!(
+                                            "<{}{}>",
+                                            del,
+                                            stamp.attrs(&prefix, next_id())
+                                        ));
+                                        del_open = true;
+                                    }
+                                    qualified(&run_prefix, "delText")
+                                } else {
+                                    close_del(&mut out, &mut del_open);
+                                    qualified(&run_prefix, "t")
+                                };
+                                out.push_str(raw(model.start, model.start));
+                                out.push_str(rpr);
+                                for item in items {
+                                    match item {
+                                        PieceItem::Text(t) => out.push_str(&format!(
+                                            "<{text_tag} xml:space=\"preserve\">{}</{text_tag}>",
+                                            escape_text(t)
+                                        )),
+                                        PieceItem::Raw(a, b) => out.push_str(raw(*a, *b)),
+                                    }
+                                }
+                                out.push_str(&format!("</{}>", run_name));
+                            }
+                        }
+                    }
+                }
+            }
+            i = model.end + 1;
+            next_run += 1;
+            continue;
+        }
+        close_del(&mut out, &mut del_open);
+        out.push_str(raw(i, i));
+        i += 1;
+    }
+    close_del(&mut out, &mut del_open);
+    if anchor.is_none() && !text.is_empty() {
+        // No visible text to attach to: the insertion ends the paragraph
+        insertion(&mut out, next_id);
+    }
+    if p_is_empty_tag {
+        out.push_str(&format!("</{}>", p_name));
+    } else {
+        out.push_str(raw(tokens.len() - 1, tokens.len() - 1));
+    }
+    drop_empty_revisions(&out)
+}
+
+/// The tracked changes on a paragraph's mark: (`"ins"` or `"del"`, author, element)
+pub fn paragraph_mark_revisions(p_xml: &str) -> Result<Vec<(String, String, String)>, String> {
+    let tokens = tokenize(p_xml)?;
+    let mut found = Vec::new();
+    let Some((a, b)) = mark_rpr_span(&tokens) else {
+        return Ok(found);
+    };
+    let mut j = a + 1;
+    while j < b {
+        let last = element_end(&tokens, j);
+        for kind in ["ins", "del"] {
+            if is_element(&tokens[j], kind) {
+                let author = attr_of(&tokens[j], "author").unwrap_or_default();
+                let element = p_xml[tokens[j].span.start..tokens[last].span.end].to_string();
+                found.push((kind.to_string(), author, element));
+            }
+        }
+        j = last + 1;
+    }
+    Ok(found)
+}
+
+/// Tokens (open, close) of the paragraph mark's `w:rPr` (inside `w:pPr`)
+fn mark_rpr_span(tokens: &[Token]) -> Option<(usize, usize)> {
+    if !matches!(tokens.first()?.ev, Event::Start(_)) {
+        return None;
+    }
+    let mut i = 1;
+    while i < tokens.len() - 1 {
+        if element_name(&tokens[i]).is_some() {
+            if !is_element(&tokens[i], "pPr") {
+                return None;
+            }
+            let ppr_end = element_end(tokens, i);
+            let mut j = i + 1;
+            while j < ppr_end {
+                let last = element_end(tokens, j);
+                if is_element(&tokens[j], "rPr") {
+                    return Some((j, last));
+                }
+                j = last + 1;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The element that marks a paragraph mark as inserted or deleted (`kind`)
+pub fn mark_revision_element(kind: &str, stamp: &RevisionStamp, id: u64) -> String {
+    format!("<w:{}{}/>", kind, stamp.attrs("w", id))
+}
+
+/// Puts a tracked change on the paragraph mark (`Some((kind, element))`, see
+/// `mark_revision_element`; one of the other kind stays) or clears both (`None`), keeping the
+/// mark's formatting
+pub fn set_paragraph_mark_revision(
+    p_xml: &str,
+    change: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let tokens = tokenize(p_xml)?;
+    let prefix = prefix_of(element_name(tokens.first().ok_or("Párrafo vacío")?).unwrap_or("w:p"));
+    let (open, mut kids) = match mark_rpr_span(&tokens) {
+        Some((a, b)) => (
+            open_tag_of(&tokens, p_xml, a, b),
+            children(&tokens, p_xml, a, b),
+        ),
+        None => (format!("<{}>", qualified(&prefix, "rPr")), Vec::new()),
+    };
+    let had = kids.iter().any(|(n, _)| n == "ins" || n == "del");
+    if !had && change.is_none() {
+        return Ok(p_xml.to_string());
+    }
+    match change {
+        // A mark can be inserted by one author and deleted by another: `ins` comes first
+        Some((kind, element)) => {
+            kids.retain(|(n, _)| n != kind);
+            let at = if kind == "del" {
+                kids.iter()
+                    .position(|(n, _)| n != "ins")
+                    .unwrap_or(kids.len())
+            } else {
+                0
+            };
+            kids.insert(at, (kind.to_string(), element.to_string()));
+        }
+        None => kids.retain(|(n, _)| n != "ins" && n != "del"),
+    }
+    let element = (!kids.is_empty()).then(|| {
+        format!(
+            "{}{}</{}>",
+            open,
+            kids.into_iter().map(|(_, x)| x).collect::<String>(),
+            qualified(&prefix, "rPr")
+        )
+    });
+    set_paragraph_property(p_xml, "rPr", element.as_deref())
 }
 
 #[cfg(test)]

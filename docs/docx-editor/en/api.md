@@ -8,9 +8,9 @@ Methods, options and events of `DocxEditor`. The full types are in the package's
 
 ## Web component
 
-Attributes of `<docx-editor>`: `src` (URL of the .docx), `sample` (opens the sample contract), `blank` (new empty document, with optional `page-size="a4|letter|legal"` and `autofocus`), `locale` (`es` or `en`), `zoom`, `gridlines="false"`, `page-labels="false"`, `readonly` (read-only; without the attribute it is editable), `show-revisions="false"` (shows the text as if the tracked changes were accepted) and `wasm-url`.
+Attributes of `<docx-editor>`: `src` (URL of the .docx), `sample` (opens the sample contract), `blank` (new empty document, with optional `page-size="a4|letter|legal"` and `autofocus`), `locale` (`es` or `en`), `zoom`, `gridlines="false"`, `page-labels="false"`, `readonly` (read-only; without the attribute it is editable), `show-revisions="false"` (shows the text as if the tracked changes were accepted), `track-changes` (turns track changes on; `track-changes="false"` keeps it off even if the document asks for it), `author` (who the changes belong to) and `wasm-url`.
 
-`<docx-toolbar>` is optional. It accepts `for="editor-id"` and `items` with the controls separated by spaces and `|` as a separator; by default it shows all of them: `undo redo | style font fontSize | bold italic underline strike superscript subscript color highlight clearFormat | left center right both lineSpacing | bulletList numberedList outdent indent | imageWrap | prevChange nextChange acceptChange rejectChange acceptAllChanges | zoom`. `style` is the list of paragraph styles, `font` and `fontSize` accept any typed name or size, `highlight` applies the last highlight color used (the arrow opens the Word colors) and `imageWrap` is a text-wrapping selector that is enabled when an image is selected; with an image selected, the alignment buttons align the image. The review buttons (previous and next change, accept, reject and accept all) are only enabled when the document has tracked changes; accept or reject resolves the change at the cursor and moves on to the next one, as in Word.
+`<docx-toolbar>` is optional. It accepts `for="editor-id"` and `items` with the controls separated by spaces and `|` as a separator; by default it shows all of them: `undo redo | style font fontSize | bold italic underline strike superscript subscript color highlight clearFormat | left center right both lineSpacing | bulletList numberedList outdent indent | imageWrap | trackChanges prevChange nextChange acceptChange rejectChange acceptAllChanges | zoom`. `style` is the list of paragraph styles, `font` and `fontSize` accept any typed name or size, `highlight` applies the last highlight color used (the arrow opens the Word colors) and `imageWrap` is a text-wrapping selector that is enabled when an image is selected; with an image selected, the alignment buttons align the image. The review buttons (previous and next change, accept, reject and accept all) are only enabled when the document has tracked changes; accept or reject resolves the change at the cursor and moves on to the next one, as in Word.
 
 ## DocxEditor
 
@@ -87,6 +87,7 @@ editor.addEventListener('selectionchange', e => console.log(e.detail.format));
 | `acceptAllRevisions({ author })` / `rejectAllRevisions({ author })` | Every change, or only one author's, in one undo step. Returns `{ count }` |
 | `nextRevision()` / `previousRevision()` | Selects the change after or before the cursor and returns it (`null` when none is left) |
 | `setShowRevisions(true \| false)` / `showRevisions` | Draws the changes or shows the text as if they were accepted, without changing the document (option `showRevisions`, default `true`) |
+| `setTrackChanges(true \| false, { author })` / `trackChanges` | Track changes: what is typed or deleted, and what the editing API changes, becomes changes of `author`. `trackChanges` is `{ enabled, author }`. Options `trackChanges` (follows the document by default) and `author` (default "Author"). See [Tracked changes](guides.md#tracked-changes) |
 
 The editor creates its own element (`editor.root`, class `docx-editor`) inside the container, and `destroy()` removes it without touching the container (`editor.container`).
 
@@ -100,5 +101,6 @@ The editor creates its own element (`editor.root`, class `docx-editor`) inside t
 | `message` | `{ message, error }`: notices to show to the user |
 | `activity` | `{ activities }`: activity marks appeared, moved or ended (see `activities()`) |
 | `revisionschange` | `{ revisions }`: the tracked changes are no longer the same (opening, editing, undoing, accepting or rejecting) |
+| `trackchangeschange` | `{ enabled, author }`: track changes was turned on or off (`setTrackChanges()`, or a document asking for it was opened) |
 
 Includes TypeScript types.

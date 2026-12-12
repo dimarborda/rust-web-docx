@@ -460,6 +460,14 @@ export interface DocxEditorOptions {
    * change were accepted. See `setShowRevisions`
    */
   showRevisions?: boolean;
+  /**
+   * Track changes mode: typing, deleting and the editing API record their changes as tracked
+   * changes of `author`. By default it follows the document (Word's "Track Changes" setting).
+   * See `setTrackChanges`
+   */
+  trackChanges?: boolean;
+  /** Who the recorded changes belong to (default "Autor" / "Author") */
+  author?: string;
 }
 
 export interface DocxEditorEventMap {
@@ -475,6 +483,14 @@ export interface DocxEditorEventMap {
   activity: CustomEvent<{ activities: ActivityInfo[] }>;
   /** The tracked changes are not the same as before (open, edit, undo, accept, reject) */
   revisionschange: CustomEvent<{ revisions: RevisionInfo[] }>;
+  /** Track changes mode was turned on or off (`setTrackChanges()`, or a document asking for it) */
+  trackchangeschange: CustomEvent<TrackChangesState>;
+}
+
+export interface TrackChangesState {
+  enabled: boolean;
+  /** Who the changes are recorded under */
+  author: string;
 }
 
 export class DocxEditor extends EventTarget {
@@ -828,6 +844,18 @@ export class DocxEditor extends EventTarget {
   readonly showRevisions: boolean;
   /** Draws the changes, or shows the text as if all were accepted; the document is not changed */
   setShowRevisions(show?: boolean): void;
+  /**
+   * Track changes mode. While it is on, typing, deleting, Enter and the editing API
+   * (`insertText`, `replaceVariables`, `insertParagraphs`, `deleteParagraphs`, `setTableCell`…)
+   * record tracked changes of `author` instead of changing the text silently. Formatting,
+   * pictures, tables and moves are not tracked.
+   */
+  readonly trackChanges: TrackChangesState;
+  /**
+   * Turns track changes on (default) or off; `author` replaces the `author` option. The
+   * document remembers the mode so Word opens it the same way; switching is not an undo step.
+   */
+  setTrackChanges(enabled?: boolean, options?: { author?: string }): void;
 
   /** Focuses the editor; when there is no caret yet it goes to the start of the document */
   focus(): void;
@@ -846,7 +874,7 @@ export type ToolbarItem =
   | 'bold' | 'italic' | 'underline' | 'strike' | 'superscript' | 'subscript' | 'color' | 'highlight' | 'clearFormat'
   | 'left' | 'center' | 'right' | 'both' | 'lineSpacing'
   | 'bulletList' | 'numberedList' | 'outdent' | 'indent' | 'imageWrap'
-  | 'prevChange' | 'nextChange' | 'acceptChange' | 'rejectChange' | 'acceptAllChanges'
+  | 'trackChanges' | 'prevChange' | 'nextChange' | 'acceptChange' | 'rejectChange' | 'acceptAllChanges'
   | 'zoom' | '|';
 
 export const DEFAULT_TOOLBAR_ITEMS: ToolbarItem[];
